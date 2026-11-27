@@ -7,7 +7,7 @@ from unittest import mock
 from urllib.parse import parse_qs
 
 from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
-from gemini_web2api.gemini import _build_payload
+from gemini_web2api.gemini import _build_headers, _build_payload, _get_url
 from gemini_web2api.server import GeminiHandler, ThreadedServer
 from gemini_web2api.tools import google_contents_to_prompt, messages_to_prompt
 
@@ -439,6 +439,112 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(events[3][1]["delta"], '{"city":"Shanghai"}')
         self.assertEqual(events[4][1]["arguments"], '{"city":"Shanghai"}')
         self.assertEqual(events[-1][1]["response"]["output"][0]["name"], "get_weather")
+
+
+class SingleAccountGoldenTests(unittest.TestCase):
+    def setUp(self):
+        self.original_config = dict(CONFIG)
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self.original_config)
+
+    def test_authenticated_single_account_request_matches_golden(self):
+        CONFIG.update({
+            "accounts": None,
+            "gemini_bl": DEFAULT_CONFIG["gemini_bl"],
+            "auth_user": "1",
+            "xsrf_token": "XSRF_GOLDEN",
+            "temporary_chats": False,
+        })
+        with mock.patch("gemini_web2api.gemini.time.time", return_value=1700000123), \
+             mock.patch(
+                 "gemini_web2api.gemini.uuid.uuid4",
+                 return_value="00000000-0000-0000-0000-000000000001",
+             ), \
+             mock.patch(
+                 "gemini_web2api.gemini.load_cookie",
+                 return_value=("SID=FAKE_SID; SAPISID=FAKE_SAP", "FAKE_SAP"),
+             ):
+            self.assertEqual(
+                _get_url(),
+                "https://gemini.google.com/u/1/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
+                "?bl=boq_assistant-bard-web-server_20260716.08_p0&hl=en&_reqid=123&rt=c",
+            )
+            self.assertEqual(
+                _build_headers(),
+                {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "https://gemini.google.com",
+                    "Referer": "https://gemini.google.com/u/1/app",
+                    "X-Same-Domain": "1",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "X-Goog-AuthUser": "1",
+                    "Cookie": "SID=FAKE_SID; SAPISID=FAKE_SAP",
+                    "Authorization": "SAPISIDHASH 1700000123_15cf9264954747e861fac7087a71a1268d7a12ad",
+                },
+            )
+            self.assertEqual(
+                _build_payload("hello golden", 1, 4),
+                "f.req=%5Bnull%2C+%22%5B%5B%5C%22hello+golden%5C%22%2C+0%2C+null%2C+null%2C+null%2C+null%2C+0%5D%2C+"
+                "%5B%5C%22en%5C%22%5D%2C+%5B%5C%22%5C%22%2C+%5C%22%5C%22%2C+%5C%22%5C%22%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+%5C%22%5C%22%5D%2C+null%2C+null%2C+null%2C+%5B0%5D%2C+1%2C+null%2C+null%2C+1%2C+"
+                "0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+%5B%5B4%5D%5D%2C+0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+1%2C+null%2C+null%2C+%5B4%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+null%2C+%5B2%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+%5C%2200000000-0000-0000-0000-000000000001%5C%22%2C+"
+                "null%2C+%5B%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+1%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+1%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%5D%22%5D&at=XSRF_GOLDEN",
+            )
+
+    def test_anonymous_single_account_request_matches_golden(self):
+        CONFIG.update({
+            "accounts": None,
+            "gemini_bl": DEFAULT_CONFIG["gemini_bl"],
+            "auth_user": None,
+            "xsrf_token": None,
+            "temporary_chats": False,
+        })
+        with mock.patch("gemini_web2api.gemini.time.time", return_value=1700000123), \
+             mock.patch(
+                 "gemini_web2api.gemini.uuid.uuid4",
+                 return_value="00000000-0000-0000-0000-000000000001",
+             ), \
+             mock.patch(
+                 "gemini_web2api.gemini.load_cookie",
+                 return_value=("", None),
+             ):
+            self.assertEqual(
+                _get_url(),
+                "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
+                "?bl=boq_assistant-bard-web-server_20260716.08_p0&hl=en&_reqid=123&rt=c",
+            )
+            self.assertEqual(
+                _build_headers(),
+                {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "https://gemini.google.com",
+                    "Referer": "https://gemini.google.com/app",
+                    "X-Same-Domain": "1",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                },
+            )
+            self.assertEqual(
+                _build_payload("hello golden", 1, 4),
+                "f.req=%5Bnull%2C+%22%5B%5B%5C%22hello+golden%5C%22%2C+0%2C+null%2C+null%2C+null%2C+null%2C+0%5D%2C+"
+                "%5B%5C%22en%5C%22%5D%2C+%5B%5C%22%5C%22%2C+%5C%22%5C%22%2C+%5C%22%5C%22%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+%5C%22%5C%22%5D%2C+null%2C+null%2C+null%2C+%5B0%5D%2C+1%2C+null%2C+null%2C+1%2C+"
+                "0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+%5B%5B4%5D%5D%2C+0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+1%2C+null%2C+null%2C+%5B4%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+null%2C+%5B2%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+%5C%2200000000-0000-0000-0000-000000000001%5C%22%2C+"
+                "null%2C+%5B%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+1%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+1%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+                "null%2C+null%2C+null%5D%22%5D",
+            )
 
 
 if __name__ == "__main__":
