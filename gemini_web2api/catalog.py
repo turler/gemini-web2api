@@ -1,14 +1,29 @@
 """Dynamic Gemini Web model catalog discovery, parsing, resolution, and cache."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
+import random
 import re
-from typing import TYPE_CHECKING
+import threading
+import time
+from typing import TYPE_CHECKING, Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from . import gemini
+from .config import CONFIG
 
 if TYPE_CHECKING:
     from .session import SessionInfo
 
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_DEFAULT_TIMEOUT_SEC = 30
 _SLUG_RE = re.compile(r"[^a-z0-9.]+")
 _VERSION_RE = re.compile(r"\b\d+(?:\.\d+)*\b")
 _THINKING_LEVELS: dict[str, int] = {
@@ -363,3 +378,220 @@ def parse_thinking(effort: str | None) -> int:
             "(expected low, medium, high, none, minimal, or xhigh)"
         )
     return level
+
+
+def _default_http_post(url: str, headers: dict[str, str], body: str) -> tuple[int, str]:
+    ctx = gemini._get_ssl_ctx()
+    proxy = CONFIG.get("proxy")
+    req = urllib.request.Request(
+        url,
+        data=body.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        if proxy:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            resp_ctx = opener.open(req, timeout=_DEFAULT_TIMEOUT_SEC)
+        else:
+            resp_ctx = urllib.request.urlopen(
+                req, timeout=_DEFAULT_TIMEOUT_SEC, context=ctx
+            )
+        with resp_ctx as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else ""
+            if (
+                isinstance(final_url, str)
+                and urllib.parse.urlparse(final_url).hostname == "accounts.google.com"
+            ):
+                raise CatalogSessionError("otAQ7b redirected to accounts.google.com")
+            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+            if len(raw) > _MAX_RESPONSE_BYTES:
+                raise CatalogError("otAQ7b response exceeded 8 MiB limit")
+            status = getattr(resp, "status", 200)
+            return status, raw.decode("utf-8", errors="replace")
+    except CatalogError:
+        raise
+    except urllib.error.HTTPError as exc:
+        final_url = exc.geturl() if hasattr(exc, "geturl") else ""
+        if (
+            isinstance(final_url, str)
+            and urllib.parse.urlparse(final_url).hostname == "accounts.google.com"
+        ):
+            raise CatalogSessionError("otAQ7b redirected to accounts.google.com") from None
+        return exc.code, ""
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise CatalogError(f"otAQ7b request failed: {type(exc).__name__}") from None
+
+
+def fetch_catalog(
+    sinfo: SessionInfo,
+    *,
+    http_post: Callable[[str, dict[str, str], str], tuple[int, str]] | None = None,
+) -> tuple[list[CatalogModel], list[str]]:
+    """Fetch and parse an account's Gemini Web model catalog via RPC otAQ7b."""
+    u = sinfo.account.u_index
+    prefix = f"/u/{u}" if u > 0 else ""
+    source_path = f"{prefix}/app"
+
+    query_params: list[tuple[str, str]] = [
+        ("rpcids", "otAQ7b"),
+        ("hl", "en"),
+        ("_reqid", str(random.randint(10000, 99999))),
+        ("rt", "c"),
+        ("source-path", source_path),
+        ("bl", sinfo.bl),
+    ]
+    if sinfo.sid:
+        query_params.append(("f.sid", sinfo.sid))
+
+    url = (
+        f"https://gemini.google.com{prefix}/_/BardChatUi/data/batchexecute?"
+        f"{urllib.parse.urlencode(query_params)}"
+    )
+
+    ext_525: list = [None] * 17
+    ext_525[0] = 1
+    ext_525[8] = [4, 5, 6, 8]
+    ext_525[16] = sinfo.gen_id
+
+    headers: dict[str, str] = {
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        "Origin": "https://gemini.google.com",
+        "Referer": f"https://gemini.google.com{prefix}/app",
+        "X-Same-Domain": "1",
+        "User-Agent": _USER_AGENT,
+        "x-goog-ext-525001261-jspb": json.dumps(ext_525, separators=(",", ":")),
+        "x-goog-ext-73010989-jspb": "[0]",
+    }
+    if sinfo.cookie_header:
+        headers["Cookie"] = sinfo.cookie_header
+    if sinfo.sapisid:
+        headers["Authorization"] = gemini.make_sapisidhash(sinfo.sapisid)
+    if u > 0:
+        headers["X-Goog-AuthUser"] = str(u)
+
+    body = urllib.parse.urlencode(
+        {
+            "f.req": '[[["otAQ7b","[]",null,"generic"]]]',
+            "at": sinfo.xsrf,
+        }
+    )
+
+    post_fn = http_post or _default_http_post
+    try:
+        status, text = post_fn(url, headers, body)
+    except CatalogError:
+        raise
+    except Exception as exc:
+        raise CatalogError(f"otAQ7b request failed: {type(exc).__name__}") from None
+
+    if status in (401, 403):
+        raise CatalogSessionError(f"otAQ7b HTTP {status}")
+    if status >= 400:
+        raise CatalogError(f"otAQ7b HTTP {status}")
+
+    return parse_catalog(text)
+
+
+@dataclass
+class _AccountCatalogState:
+    models: list[CatalogModel] = field(default_factory=list)
+    fetched_at: float | None = None
+    last_error: str | None = None
+    sinfo: SessionInfo | None = None
+
+
+class AccountCatalogs:
+    """Thread-safe per-account Gemini Web model catalog cache."""
+
+    def __init__(
+        self,
+        *,
+        http_post: Callable[[str, dict[str, str], str], tuple[int, str]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        ttl_sec: float = 900.0,
+    ) -> None:
+        self._http_post = http_post
+        self._clock = clock
+        self._ttl_sec = float(ttl_sec)
+        self._lock = threading.Lock()
+        self._entries: dict[str, _AccountCatalogState] = {}
+
+    def refresh(self, email: str, sinfo: SessionInfo) -> list[CatalogModel]:
+        with self._lock:
+            entry = self._entries.get(email)
+            if entry is None:
+                entry = _AccountCatalogState()
+                self._entries[email] = entry
+            entry.sinfo = sinfo
+
+        try:
+            models, _skipped = fetch_catalog(sinfo, http_post=self._http_post)
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                entry = self._entries.setdefault(email, _AccountCatalogState(sinfo=sinfo))
+                entry.last_error = err_text
+            raise
+
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.setdefault(email, _AccountCatalogState(sinfo=sinfo))
+            entry.models = list(models)
+            entry.fetched_at = now
+            entry.last_error = None
+            return list(entry.models)
+
+    def models(self, email: str) -> list[CatalogModel]:
+        refresh_sinfo: SessionInfo | None = None
+        with self._lock:
+            entry = self._entries.get(email)
+            if entry is None:
+                return []
+            is_stale = (
+                entry.fetched_at is None
+                or (self._clock() - entry.fetched_at) >= self._ttl_sec
+            )
+            if is_stale and entry.sinfo is not None:
+                refresh_sinfo = entry.sinfo
+
+        if refresh_sinfo is not None:
+            try:
+                self.refresh(email, refresh_sinfo)
+            except Exception:
+                pass
+
+        with self._lock:
+            entry = self._entries.get(email)
+            return list(entry.models) if entry is not None else []
+
+    def union(self) -> list[CatalogModel]:
+        with self._lock:
+            result: list[CatalogModel] = []
+            seen: set[str] = set()
+            for entry in self._entries.values():
+                for model in entry.models:
+                    if model.name not in seen:
+                        seen.add(model.name)
+                        result.append(model)
+            return result
+
+    def snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            now = self._clock()
+            out: dict[str, dict] = {}
+            for email, entry in self._entries.items():
+                age = (
+                    round(max(0.0, now - entry.fetched_at), 1)
+                    if entry.fetched_at is not None
+                    else None
+                )
+                out[email] = {
+                    "count": len(entry.models),
+                    "age": age,
+                    "last_error": entry.last_error,
+                }
+            return out

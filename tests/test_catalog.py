@@ -3,17 +3,24 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
+from unittest import mock
+import urllib.error
+import urllib.parse
 
 from gemini_web2api.catalog import (
+    AccountCatalogs,
     CatalogError,
     CatalogModel,
     CatalogSessionError,
     ModelSelectionError,
+    fetch_catalog,
     parse_catalog,
     parse_thinking,
     resolve,
 )
+from gemini_web2api.session import SessionInfo
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "otAQ7b_answer.txt"
 
@@ -417,6 +424,261 @@ class CatalogParseAndResolveTests(unittest.TestCase):
         for bad in ("bogus", "ultra", "max", "2"):
             with self.assertRaises(ValueError):
                 parse_thinking(bad)
+
+
+def _make_session_info(
+    *,
+    email: str = "acct-a@example.com",
+    u_index: int = 4,
+    cookie_header: str = "SID=SECRET_SID_VAL; SAPISID=SECRET_SAPISID_VAL",
+    xsrf: str = "SECRET_XSRF_TOKEN",
+    bl: str = "boq_gemini-web-uiserver_20261127.01_p0",
+    sapisid: str | None = "SECRET_SAPISID_VAL",
+    sid: str | None = "-9876543210",
+    gen_id: str = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+) -> SessionInfo:
+    return SessionInfo(
+        account=SimpleNamespace(email=email, u_index=u_index),
+        cookie_header=cookie_header,
+        xsrf=xsrf,
+        bl=bl,
+        sapisid=sapisid,
+        fetched_at=100.0,
+        sid=sid,
+        gen_id=gen_id,
+    )
+
+
+class CatalogFetchAndCacheTests(unittest.TestCase):
+    def test_fetch_sends_authenticated_rpc(self):
+        fixture_text = FIXTURE_PATH.read_text(encoding="utf-8")
+        captured: list[tuple[str, dict[str, str], str]] = []
+
+        def fake_post(url: str, headers: dict[str, str], body: str) -> tuple[int, str]:
+            captured.append((url, headers, body))
+            return 200, fixture_text
+
+        sinfo4 = _make_session_info(u_index=4, sid="-9876543210")
+        models4, skipped4 = fetch_catalog(sinfo4, http_post=fake_post)
+        self.assertEqual(len(models4), 4)
+        self.assertEqual(skipped4, [])
+
+        url4, hdr4, body4 = captured[0]
+        parsed4 = urllib.parse.urlparse(url4)
+        self.assertEqual(parsed4.scheme, "https")
+        self.assertEqual(parsed4.netloc, "gemini.google.com")
+        self.assertEqual(parsed4.path, "/u/4/_/BardChatUi/data/batchexecute")
+        qs4 = urllib.parse.parse_qs(parsed4.query)
+        self.assertEqual(qs4["rpcids"], ["otAQ7b"])
+        self.assertEqual(qs4["hl"], ["en"])
+        self.assertEqual(qs4["rt"], ["c"])
+        self.assertEqual(qs4["source-path"], ["/u/4/app"])
+        self.assertEqual(qs4["bl"], [sinfo4.bl])
+        self.assertEqual(qs4["f.sid"], ["-9876543210"])
+        self.assertRegex(qs4["_reqid"][0], r"^\d{5}$")
+
+        form4 = urllib.parse.parse_qs(body4)
+        self.assertEqual(form4["f.req"], ['[[["otAQ7b","[]",null,"generic"]]]'])
+        self.assertEqual(form4["at"], [sinfo4.xsrf])
+
+        self.assertEqual(hdr4["Content-Type"], "application/x-www-form-urlencoded;charset=UTF-8")
+        self.assertEqual(hdr4["Origin"], "https://gemini.google.com")
+        self.assertEqual(hdr4["Referer"], "https://gemini.google.com/u/4/app")
+        self.assertEqual(hdr4["X-Same-Domain"], "1")
+        self.assertEqual(hdr4["Cookie"], sinfo4.cookie_header)
+        self.assertTrue(hdr4["Authorization"].startswith("SAPISIDHASH "))
+        self.assertEqual(hdr4["X-Goog-AuthUser"], "4")
+        self.assertEqual(hdr4["x-goog-ext-73010989-jspb"], "[0]")
+        ext525 = json.loads(hdr4["x-goog-ext-525001261-jspb"])
+        self.assertEqual(len(ext525), 17)
+        self.assertEqual(ext525[0], 1)
+        self.assertEqual(ext525[8], [4, 5, 6, 8])
+        self.assertEqual(ext525[16], sinfo4.gen_id)
+        self.assertEqual(
+            hdr4["x-goog-ext-525001261-jspb"],
+            json.dumps(ext525, separators=(",", ":")),
+        )
+
+        # u_index == 0 without sid or sapisid
+        sinfo0 = _make_session_info(u_index=0, sid=None, sapisid=None)
+        models0, _ = fetch_catalog(sinfo0, http_post=fake_post)
+        self.assertEqual(len(models0), 4)
+        url0, hdr0, _body0 = captured[1]
+        parsed0 = urllib.parse.urlparse(url0)
+        self.assertEqual(parsed0.path, "/_/BardChatUi/data/batchexecute")
+        qs0 = urllib.parse.parse_qs(parsed0.query)
+        self.assertEqual(qs0["source-path"], ["/app"])
+        self.assertNotIn("f.sid", qs0)
+        self.assertEqual(hdr0["Referer"], "https://gemini.google.com/app")
+        self.assertNotIn("X-Goog-AuthUser", hdr0)
+        self.assertNotIn("Authorization", hdr0)
+
+    def test_reports_failures_without_session_values(self):
+        sinfo = _make_session_info(
+            cookie_header="SID=SUPER_SECRET_COOKIE; SAPISID=SUPER_SECRET_SAP",
+            xsrf="SUPER_SECRET_AT",
+            sapisid="SUPER_SECRET_SAP",
+            sid="SUPER_SECRET_FSID",
+        )
+        secrets = (
+            "SUPER_SECRET_COOKIE",
+            "SUPER_SECRET_SAP",
+            "SUPER_SECRET_AT",
+            "SUPER_SECRET_FSID",
+            "f.sid=",
+            "rpcids=otAQ7b",
+        )
+
+        # HTTP 401 and 403 -> CatalogSessionError
+        for status in (401, 403):
+            with self.subTest(status=status):
+                def post_err(url, _h, _b, code=status):
+                    return code, f"echo {sinfo.cookie_header} {sinfo.xsrf} {sinfo.sid} {url}"
+
+                with self.assertRaises(CatalogSessionError) as ctx:
+                    fetch_catalog(sinfo, http_post=post_err)
+                self.assertTrue(ctx.exception.session_rejected)
+                msg = str(ctx.exception)
+                for secret in secrets:
+                    self.assertNotIn(secret, msg)
+
+        # HTTP 500 -> CatalogError (not session_rejected)
+        def post_500(url, _h, _b):
+            return 500, f"err {sinfo.cookie_header} {sinfo.xsrf} {url}"
+
+        with self.assertRaises(CatalogError) as ctx_500:
+            fetch_catalog(sinfo, http_post=post_500)
+        self.assertFalse(ctx_500.exception.session_rejected)
+        for secret in secrets:
+            self.assertNotIn(secret, str(ctx_500.exception))
+
+        # Transport OSError carrying secrets -> wrapped CatalogError without secrets
+        def post_oserr(url, _h, _b):
+            raise OSError(f"boom {url} {sinfo.cookie_header} {sinfo.xsrf} {sinfo.sid}")
+
+        with self.assertRaises(CatalogError) as ctx_os:
+            fetch_catalog(sinfo, http_post=post_oserr)
+        self.assertFalse(ctx_os.exception.session_rejected)
+        for secret in secrets:
+            self.assertNotIn(secret, str(ctx_os.exception))
+
+    def test_default_http_post_enforces_8mib_cap_and_redacts_errors(self):
+        sinfo = _make_session_info(sid="SECRET_FSID_123")
+        oversized = b"x" * (8 * 1024 * 1024 + 10)
+
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+        fake_resp.status = 200
+        fake_resp.geturl.return_value = "https://gemini.google.com/u/4/_/BardChatUi/data/batchexecute"
+        fake_resp.read.side_effect = lambda n=-1: oversized[:n] if n >= 0 else oversized
+
+        with mock.patch("gemini_web2api.catalog.urllib.request.urlopen", return_value=fake_resp):
+            with self.assertRaises(CatalogError) as ctx_big:
+                fetch_catalog(sinfo)
+        self.assertIn("8 MiB", str(ctx_big.exception))
+        self.assertFalse(ctx_big.exception.session_rejected)
+
+        # Redirect to accounts.google.com -> CatalogSessionError
+        redir_resp = mock.MagicMock()
+        redir_resp.__enter__.return_value = redir_resp
+        redir_resp.__exit__.return_value = False
+        redir_resp.status = 200
+        redir_resp.geturl.return_value = "https://accounts.google.com/v3/signin?continue=secret"
+        redir_resp.read.return_value = b"<html>signin</html>"
+
+        with mock.patch("gemini_web2api.catalog.urllib.request.urlopen", return_value=redir_resp):
+            with self.assertRaises(CatalogSessionError) as ctx_redir:
+                fetch_catalog(sinfo)
+        self.assertTrue(ctx_redir.exception.session_rejected)
+
+        # URLError carrying query string -> redacted
+        url_err = urllib.error.URLError("failed on https://gemini.google.com/?f.sid=SECRET_FSID_123")
+        with mock.patch("gemini_web2api.catalog.urllib.request.urlopen", side_effect=url_err):
+            with self.assertRaises(CatalogError) as ctx_url:
+                fetch_catalog(sinfo)
+        self.assertNotIn("SECRET_FSID_123", str(ctx_url.exception))
+        self.assertNotIn("f.sid=", str(ctx_url.exception))
+
+    def test_account_catalogs_cache_ttl_failure_keeps_last_good_union_snapshot(self):
+        now = [100.0]
+
+        def clock() -> float:
+            return now[0]
+
+        body_a = _make_rpc_body(
+            [
+                _make_entry("8c46e95b1a07cecc", category="Auto", display="Auto", number=6),
+                _make_entry("56fdd199312815e2", category="4 Hydrogen", display="Everyday help", number=1),
+            ],
+            tiers=[8],
+        )
+        body_b = _make_rpc_body(
+            [
+                _make_entry("8c46e95b1a07cecc", category="Auto", display="Auto", number=6),
+                _make_entry("95a4c0abcba24364", category="Carbon", display="Code & complex work", number=8),
+            ],
+            tiers=[8],
+        )
+
+        fail_a = [False]
+        calls: list[str] = []
+
+        def fake_post(url: str, _h: dict[str, str], _b: str) -> tuple[int, str]:
+            calls.append(url)
+            if "/u/4/" in url:
+                if fail_a[0]:
+                    return 500, "SECRET_COOKIE_SHOULD_NOT_LEAK"
+                return 200, body_a
+            return 200, body_b
+
+        sinfo_a = _make_session_info(email="acct-a@example.com", u_index=4)
+        sinfo_b = _make_session_info(email="acct-b@example.com", u_index=2)
+        catalogs = AccountCatalogs(http_post=fake_post, clock=clock, ttl_sec=60.0)
+
+        # Initial refresh
+        res_a = catalogs.refresh("acct-a@example.com", sinfo_a)
+        self.assertEqual([m.name for m in res_a], ["gemini-auto", "gemini-everyday-help"])
+        self.assertEqual(len(calls), 1)
+
+        # Cached within TTL
+        now[0] = 130.0
+        self.assertEqual(
+            [m.name for m in catalogs.models("acct-a@example.com")],
+            ["gemini-auto", "gemini-everyday-help"],
+        )
+        self.assertEqual(len(calls), 1)
+
+        # Stale (>= ttl_sec) triggers refresh; failure keeps last good list & records safe last_error
+        now[0] = 165.0
+        fail_a[0] = True
+        kept = catalogs.models("acct-a@example.com")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([m.name for m in kept], ["gemini-auto", "gemini-everyday-help"])
+
+        snap = catalogs.snapshot()
+        self.assertEqual(snap["acct-a@example.com"]["count"], 2)
+        self.assertEqual(snap["acct-a@example.com"]["age"], 65.0)
+        self.assertIsNotNone(snap["acct-a@example.com"]["last_error"])
+        self.assertIn("CatalogError", snap["acct-a@example.com"]["last_error"])
+        self.assertNotIn("SECRET_COOKIE_SHOULD_NOT_LEAK", snap["acct-a@example.com"]["last_error"])
+
+        # Direct refresh() re-raises on failure and still preserves last good list
+        with self.assertRaises(CatalogError):
+            catalogs.refresh("acct-a@example.com", sinfo_a)
+        self.assertEqual(len(calls), 3)
+
+        # Second account + union deduplicates preserving first-seen canonical order
+        now[0] = 170.0
+        catalogs.refresh("acct-b@example.com", sinfo_b)
+        union_models = catalogs.union()
+        self.assertEqual(
+            [m.name for m in union_models],
+            ["gemini-auto", "gemini-everyday-help", "gemini-code-complex-work"],
+        )
+
+        # Unknown account returns empty list
+        self.assertEqual(catalogs.models("missing@example.com"), [])
 
 
 if __name__ == "__main__":
