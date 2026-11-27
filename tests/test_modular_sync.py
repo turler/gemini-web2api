@@ -22,6 +22,7 @@ from gemini_web2api.gemini import (
     generate_stream,
     make_sapisidhash,
 )
+from gemini_web2api import multimodal
 from gemini_web2api.server import GeminiHandler, ThreadedServer
 from gemini_web2api.session import SessionInfo
 from gemini_web2api.tools import google_contents_to_prompt, messages_to_prompt
@@ -766,6 +767,112 @@ class GeminiSessionClientTests(unittest.TestCase):
             session=sess,
             on_set_cookie=cb,
         )
+
+
+class MultimodalSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.original_config = dict(CONFIG)
+        self.original_global_cache = dict(multimodal._page_tokens_cache)
+        CONFIG["log_requests"] = False
+        multimodal._page_tokens_cache.clear()
+        multimodal._page_tokens_cache.update({"tokens": {}, "ts": 0})
+        with multimodal._session_page_tokens_lock:
+            multimodal._session_page_tokens_cache.clear()
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self.original_config)
+        multimodal._page_tokens_cache.clear()
+        multimodal._page_tokens_cache.update(self.original_global_cache)
+        with multimodal._session_page_tokens_lock:
+            multimodal._session_page_tokens_cache.clear()
+
+    def _make_session(self, email, u_index):
+        return SessionInfo(
+            account=Account(email=email, u_index=u_index),
+            cookie_header=f"SID=SID_{u_index}; SAPISID=SAP_{u_index}",
+            xsrf=f"XSRF_{u_index}",
+            bl="boq_live",
+            sapisid=f"SAP_{u_index}",
+            fetched_at=100.0,
+        )
+
+    def test_cached_page_tokens_isolated_per_session(self):
+        sess_a = self._make_session("a@gmail.com", 4)
+        sess_b = self._make_session("b@gmail.com", 2)
+        seen_urls = []
+
+        def fake_urlopen(req, context=None, timeout=30):
+            seen_urls.append(req.full_url)
+            resp = mock.MagicMock()
+            if "/u/4/app" in req.full_url:
+                html = '"qKIAYe":"push_A","Ylro7b":"pctx_A"'
+            else:
+                html = '"qKIAYe":"push_B","Ylro7b":"pctx_B"'
+            resp.read.return_value = html.encode("utf-8")
+            return resp
+
+        with mock.patch("gemini_web2api.multimodal.urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch("gemini_web2api.multimodal.load_cookie", side_effect=AssertionError("must not call load_cookie")):
+            tok_a1 = multimodal._cached_page_tokens(sess_a)
+            tok_b1 = multimodal._cached_page_tokens(sess_b)
+            tok_a2 = multimodal._cached_page_tokens(sess_a)
+
+        self.assertEqual(tok_a1, {"push_id": "push_A", "pctx": "pctx_A"})
+        self.assertEqual(tok_b1, {"push_id": "push_B", "pctx": "pctx_B"})
+        self.assertEqual(tok_a2, tok_a1)
+        self.assertEqual(
+            seen_urls,
+            [
+                "https://gemini.google.com/u/4/app",
+                "https://gemini.google.com/u/2/app",
+            ],
+        )
+        self.assertEqual(multimodal._page_tokens_cache, {"tokens": {}, "ts": 0})
+
+    def test_upload_image_with_session_uses_session_headers_and_classifies_401_429(self):
+        sess = self._make_session("a@gmail.com", 4)
+        with multimodal._session_page_tokens_lock:
+            multimodal._session_page_tokens_cache[("a@gmail.com", 4)] = {
+                "tokens": {"push_id": "push_4", "pctx": "pctx_4"},
+                "ts": 10**12,
+            }
+
+        captured_reqs = []
+
+        def fake_urlopen(req, context=None, timeout=30):
+            captured_reqs.append(req)
+            resp = mock.MagicMock()
+            if req.full_url == "https://content-push.googleapis.com/upload/":
+                resp.headers = {"X-Goog-Upload-URL": "https://content-push.googleapis.com/upload/session-1"}
+                return resp
+            resp.read.return_value = b"/uploaded/ref-4"
+            return resp
+
+        with mock.patch("gemini_web2api.multimodal.time.time", return_value=1700000123), \
+             mock.patch("gemini_web2api.multimodal.urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch("gemini_web2api.multimodal.load_cookie", side_effect=AssertionError("must not call load_cookie")):
+            ref = multimodal.upload_image(b"\x89PNG\r\n\x1a\n", "pic.png", "image/png", session=sess)
+
+        self.assertEqual(ref, "/uploaded/ref-4")
+        start_headers = dict(captured_reqs[0].header_items())
+        self.assertEqual(start_headers["Cookie"], "SID=SID_4; SAPISID=SAP_4")
+        self.assertEqual(start_headers["X-goog-authuser"], "4")
+        self.assertEqual(start_headers["Push-id"], "push_4")
+        self.assertEqual(start_headers["X-client-pctx"], "pctx_4")
+        self.assertTrue(start_headers["Authorization"].startswith("SAPISIDHASH "))
+
+        for code, exc_cls in [(401, UpstreamAuthError), (403, UpstreamAuthError), (429, UpstreamRateLimited)]:
+            err = urllib.error.HTTPError(
+                "https://content-push.googleapis.com/upload/",
+                code,
+                "Err",
+                Message(),
+                io.BytesIO(b""),
+            )
+            with mock.patch("gemini_web2api.multimodal.urllib.request.urlopen", side_effect=err):
+                with self.assertRaises(exc_cls):
+                    multimodal.upload_image(b"\x89PNG\r\n\x1a\n", "pic.png", "image/png", session=sess)
 
 
 if __name__ == "__main__":
