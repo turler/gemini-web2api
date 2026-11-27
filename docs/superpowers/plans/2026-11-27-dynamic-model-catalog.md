@@ -406,7 +406,181 @@ Every Go reference test intent required by the master spec maps 1-to-1 to a Pyth
 
 ---
 
-<!-- PHASE_S2_PLACEHOLDER -->
-<!-- PHASE_S2_PLACEHOLDER -->
+## Phase S2 — Stream `s2-server` (Config, Dynamic Server Routing, Endpoints & Docs)
+
+- **Branch / Worktree:** `swarm/g2a-models/s2-server` (`wt/s2-server`) — runs in **parallel** with Phase S1.
+- **Owns (only these files):** `gemini_web2api/server.py`, `gemini_web2api/config.py`, `gemini_web2api/models.py`, `gemini_web2api/_catalog_stub.py` (temporary stub, deleted in Phase 3), `README.md`, `deploy/config.multi.example.json`, `tests/test_dynamic_models_server.py` (new).
+- **Must NOT edit:** `gemini_web2api/catalog.py` (do not create it), `gemini_web2api/session.py`, `gemini_web2api/gemini.py`, `gemini_web2api/__main__.py`, or any existing `tests/test_*.py`.
+- **ADR range:** `ADR-201..209` (append to `docs/superpowers/plans/notes.md` if needed).
+- **Gate command:**
+  ```bash
+  env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
+  ```
+
+---
+
+### Task S2.1: Create Temporary `_catalog_stub.py` and Add Config Keys & Validation in `gemini_web2api/config.py`
+
+- **Phase:** Phase S2 (`s2-server`)
+- **Depends on:** None
+- **Difficulty:** Easy
+- **ACs:** AC-5, AC-8 (config foundation)
+- **Files:**
+  - Create: `gemini_web2api/_catalog_stub.py` (temporary parallel stub matching the Frozen Interface)
+  - Modify: `gemini_web2api/config.py`
+  - Create: `tests/test_dynamic_models_server.py` (initial config test class)
+- **Interfaces:**
+  - `gemini_web2api/_catalog_stub.py`: implements `CatalogModel`, `ModelSelectionError(ValueError)` (`.unavailable`), `CatalogError(RuntimeError)` (`.session_rejected = False`), `CatalogSessionError(CatalogError)` (`.session_rejected = True`), `Route`, `parse_catalog`, `fetch_catalog`, `resolve`, `parse_thinking`, and `AccountCatalogs` with identical signatures to the Frozen Interface so S2's server implementation and tests run independently before S1 merges.
+  - `gemini_web2api/config.py`:
+    - Add to `DEFAULT_CONFIG`:
+      - `"model_catalog": "dynamic"`
+      - `"model_catalog_ttl_sec": 900`
+      - Keep `"default_model": "gemini-3.6-flash"` (single-account & static mode default).
+    - Track `_EXPLICIT_CONFIG_KEYS: set[str] = set()` populated in `load_config(path)` with `loaded.keys()`.
+    - Add `resolve_dynamic_default_model(cfg: dict) -> str`: returns `cfg["default_model"]` if explicitly configured (`cfg is CONFIG and "default_model" in _EXPLICIT_CONFIG_KEYS`, or `cfg.get("default_model") not in (None, "", DEFAULT_CONFIG["default_model"])`), else `"gemini-auto"`.
+    - Extend `validate_multi_account_config(cfg, *, warn=None)`:
+      - Validate `cfg.get("model_catalog", "dynamic") in {"dynamic", "static"}` (else raise `ValueError`).
+      - Validate `ttl = cfg.get("model_catalog_ttl_sec", 900)` is `isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and ttl > 0` (else raise `ValueError`).
+- **TDD Steps:**
+  1. Create `tests/test_dynamic_models_server.py` with `DynamicCatalogConfigTests`:
+     - `test_config_defaults_and_validation_for_model_catalog_and_ttl`: asserts `DEFAULT_CONFIG["model_catalog"] == "dynamic"`, `DEFAULT_CONFIG["model_catalog_ttl_sec"] == 900`, `validate_multi_account_config` accepts `"dynamic"`/`"static"` and positive numeric TTLs, and raises `ValueError` for `"bogus"`, `0`, `-1`, `True`, `"900"` (using `acct-a@example.com:4`).
+     - `test_dynamic_default_model_defaults_to_gemini_auto_and_honors_explicit_override`: verifies omitted `default_model` -> `"gemini-auto"`, explicit `"gemini-neon"` -> `"gemini-neon"`, and JSON loaded via `load_config` with explicit `"default_model": "gemini-3.6-flash"` -> `"gemini-3.6-flash"`.
+  2. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_dynamic_models_server` -> confirm failure.
+  3. Create `gemini_web2api/_catalog_stub.py` and update `gemini_web2api/config.py`.
+  4. Re-run `tests.test_dynamic_models_server` -> PASS.
+
+---
+
+### Task S2.2: Wire `AccountCatalogs` into `MultiAccountRuntime` and Dynamic GET Endpoints in `gemini_web2api/server.py`
+
+- **Phase:** Phase S2 (`s2-server`)
+- **Depends on:** S2.1
+- **Difficulty:** Medium
+- **ACs:** AC-5 (`/v1/models`, `/v1beta/models`, `/`), AC-7 (refresh failure keeps last good list, `/v1/accounts` catalog fields, safe logging)
+- **Files:**
+  - Modify: `gemini_web2api/server.py`
+  - Modify: `tests/test_dynamic_models_server.py`
+- **Interfaces:**
+  - Fallback import at top of `gemini_web2api/server.py`:
+    ```python
+    try:
+        from .catalog import (
+            AccountCatalogs,
+            CatalogModel,
+            ModelSelectionError,
+            Route,
+            parse_thinking,
+            resolve as resolve_catalog_model,
+        )
+    except ImportError:  # pragma: no cover - removed in Phase 3 after s1 merges
+        from ._catalog_stub import (
+            AccountCatalogs,
+            CatalogModel,
+            ModelSelectionError,
+            Route,
+            parse_thinking,
+            resolve as resolve_catalog_model,
+        )
+    ```
+  - `MultiAccountRuntime.__init__`: adds optional keyword args `catalogs: AccountCatalogs | None = None`, `model_catalog: str | None = None`, `default_model: str | None = None`.
+    - Sets `self.catalogs = catalogs`, `self.model_catalog = model_catalog or ("dynamic" if catalogs is not None else "static")`, `self.is_dynamic = (self.model_catalog == "dynamic" and self.catalogs is not None)`, `self.default_model = default_model or ("gemini-auto" if self.is_dynamic else CONFIG["default_model"])`.
+    - Direct calls `MultiAccountRuntime(pool, sessions, ...)` without `catalogs` default to static mode -> all existing `tests/test_multi_account_server.py` tests stay untouched and green.
+  - `MultiAccountRuntime.from_config(cls, cfg, *, accounts=None, http_post=None)`:
+    - When `cfg.get("model_catalog", "dynamic") == "dynamic"`: builds `AccountCatalogs(http_post=http_post, ttl_sec=float(cfg.get("model_catalog_ttl_sec", 900)))` and passes `catalogs=catalogs, model_catalog="dynamic", default_model=resolve_dynamic_default_model(cfg)`.
+    - When `"static"`: passes `catalogs=None, model_catalog="static", default_model=cfg.get("default_model", CONFIG["default_model"])`.
+  - `_refresh_loop`: if `self.is_dynamic`, calls `self.refresh_once()` once immediately before `while not self._stop_event.wait(interval):` so startup populates catalogs without editing `__main__.py`.
+  - `refresh_once()`:
+    - After `sinfo = sess.info(force=True)` succeeds, if `self.is_dynamic`: calls `self.catalogs.refresh(email, sinfo)`.
+    - On exception `e`: logs `f"Catalog refresh failed for {email}: {type(e).__name__}: {e}"` (never cookies/tokens); if `getattr(e, "session_rejected", False)`, marks account invalid via `self.pool.mark_invalid(email, f"{type(e).__name__}: {e}")`; otherwise keeps account `ok` and preserves the last good catalog inside `AccountCatalogs`.
+    - After iterating all accounts, if `self.is_dynamic`, checks `union = self.catalogs.union()`: if `union` is non-empty and `self.default_model` fails `resolve_catalog_model(self.default_model, union)`, logs one warning line.
+  - `do_GET`:
+    - `GET /v1/models` (dynamic): returns `{"object": "list", "data": [{"id": m.name, "object": "model", "created": 1700000000, "owned_by": "google", "display_name": m.display, "description": m.category} for m in rt.catalogs.union()]}` (only canonical discovered names; no old names, no alias rows).
+    - `GET /v1beta/models` (dynamic): returns `{"models": [{"name": f"models/{m.name}", "displayName": m.display, "description": m.category, "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]} for m in rt.catalogs.union()]}`.
+    - `GET /` (dynamic): returns `{"status": "ok", "version": __version__, "models": [m.name for m in rt.catalogs.union()]}`.
+    - `GET /v1/accounts` (dynamic): enriches each `rt.pool.snapshot()` row with `models` (`count`), `catalog_age_sec` (`age`), `catalog_error` (`last_error`) from `rt.catalogs.snapshot()`. Static/single-account responses stay identical to `main`.
+- **TDD Steps:**
+  1. Add tests to `tests/test_dynamic_models_server.py`:
+     - `test_dynamic_model_listings_v1_v1beta_and_root`: verifies `/v1/models` lists exactly the 4 canonical names (`gemini-auto`, `gemini-everyday-help`, `gemini-deeper-analysis`, `gemini-code-complex-work`) with `display_name` and `description` and NO legacy names or aliases; verifies `/v1beta/models` Google shape and `/` `models` list.
+     - `test_accounts_endpoint_includes_catalog_fields_and_no_secrets`: verifies `/v1/accounts` rows contain `models`, `catalog_age_sec`, `catalog_error` and never contain cookies, `xsrf`, or internal model ids.
+     - `test_refresh_once_failure_keeps_last_good_leaves_ok_unless_session_rejected`: initial refresh succeeds -> second refresh raises non-session `CatalogError` -> last good models kept, account stays `ok`, safe log written without cookie/xsrf, `/v1/accounts` shows `catalog_error` -> third refresh raises `CatalogSessionError(session_rejected=True)` -> account marked `invalid`.
+     - `test_refresh_once_logs_warning_when_configured_default_model_missing_from_union`: configures `default_model="gemini-3.6-flash"` in dynamic mode, runs `refresh_once()`, asserts warning logged without raising.
+  2. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_dynamic_models_server` -> confirm new tests fail.
+  3. Implement runtime and `do_GET` changes in `gemini_web2api/server.py`.
+  4. Re-run `tests.test_dynamic_models_server` and `tests.test_multi_account_server` -> PASS.
+
+---
+
+### Task S2.3: Implement Dynamic Request Validation, Thinking Mapping, Per-Account Resolution & Failover in `gemini_web2api/server.py`
+
+- **Phase:** Phase S2 (`s2-server`)
+- **Depends on:** S2.2
+- **Difficulty:** Hard
+- **ACs:** AC-5 (unknown + 8 legacy names -> 400, alias routing, default `gemini-auto`, `reasoning_effort` + `thinkingBudget`), AC-6 (account missing model fails over without penalty; pinned -> 400), AC-7 (empty union -> 503), AC-8 (static & single-account preserved)
+- **Files:**
+  - Modify: `gemini_web2api/server.py`
+  - Modify: `tests/test_dynamic_models_server.py`
+- **Interfaces:**
+  - Helper `_strip_legacy_think_suffix(raw_model: str) -> str`: if `"@think="` in `raw_model`, strips suffix, emits ONE `log(...)` line noting `@think` is ignored in dynamic mode, and returns the base name.
+  - Helper `_parse_google_thinking_budget(req: dict) -> int`: reads `req.get("generationConfig", {}).get("thinkingConfig", {}).get("thinkingBudget")`; `None` -> `parse_thinking(None)` (`1`); non-int or bool -> `ValueError`; `<= 0` -> `"low"` (`1`), `<= 8192` -> `"medium"` (`4`), else `"high"` (`2`).
+  - Helper `_prepare_dynamic_request(self, rt, raw_model, *, effort=None, thinking_budget_req=None) -> tuple[str, int] | None`:
+    - Strips `@think=` suffix if present.
+    - Parses thinking level (`_parse_google_thinking_budget` on Google path; `parse_thinking(effort)` on chat/responses where responses also checks `req.get("reasoning", {}).get("effort")`); invalid -> sends `400 {"error": {"code": "invalid_request", "message": str(e)}}`, returns `None`.
+    - Validates `requested_name` against `rt.catalogs.union()` BEFORE leasing via `resolve_catalog_model(requested_name, rt.catalogs.union())`:
+      - `ModelSelectionError` with `unavailable=True` -> `503 {"error": {"code": "models_unavailable", "message": str(e)}}`.
+      - `ModelSelectionError` with `unavailable=False` -> `400 {"error": {"code": "invalid_request", "message": str(e)}}`.
+      - Returns `None` (0 upstream calls, 0 leases).
+  - Update `_execute_pooled` and `_stream_pooled`:
+    - Accept optional `requested_model: str | None = None, thinking: int | None = None`.
+    - In dynamic mode (`rt.is_dynamic and requested_model is not None`):
+      - After leasing `email`, resolve `acct_model = resolve_catalog_model(requested_model, rt.catalogs.models(email))`.
+      - On `ModelSelectionError`:
+        - Do NOT call `lease.fail(...)` (account A is NOT penalized).
+        - If `pin`: send `400 {"error": {"code": "invalid_request", "message": f"model {requested_model!r} not available on pinned account {email}"}}` and return.
+        - If unpinned: `excluded.add(email)` and continue to another account without consuming `rt.max_failover` (bounded by `len(rt.sessions)` skips; if none left, `rt.pool.lease` raises `NoAccountAvailable` -> 503).
+      - Build `route = Route(model=acct_model, thinking=thinking)` and invoke `action` / `make_stream` with `route` (passing `route=route` into `generate` / `generate_stream`).
+      - Return/forward `acct_model.name` (canonical name) so chat JSON/SSE, responses JSON/SSE, and Google JSON/SSE all emit the canonical model name.
+    - In static mode (`not rt.is_dynamic`) and single-account mode (`rt is None`): call `resolve_model(...)` and `generate` / `generate_stream` WITHOUT `route=...` (identical to `main`).
+- **TDD Steps:**
+  1. Add tests to `tests/test_dynamic_models_server.py`:
+     - `test_unknown_and_all_eight_legacy_models_return_400_with_zero_upstream_calls_across_all_endpoints`: tests `"gemini-9-ultra"` and every one of the 8 legacy names (`gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-thinking`, `gemini-3.5-flash-thinking-lite`, `gemini-3.1-pro`, `gemini-3.1-pro-enhanced`, `gemini-flash-lite`) against `/v1/chat/completions`, `/v1/responses`, `/v1beta/models/<name>:generateContent`, and `/v1beta/models/<name>:streamGenerateContent`; asserts HTTP `400`, available canonical names listed in error body, and `0` upstream `generate`/`generate_stream` calls.
+     - `test_alias_routes_to_discovered_model_and_returns_canonical_name_and_default_auto`: verifies `model: "gemini-4-hydrogen"` passes `route.model.model_id == "56fdd199312815e2"` and returns `"model": "gemini-everyday-help"` (both JSON and SSE); verifies omitted `model` routes to `gemini-auto` (`8c46e95b1a07cecc`); verifies `"gemini-neon@think=0"` strips suffix, logs one line, and routes to Neon.
+     - `test_reasoning_effort_and_google_thinking_budget_mapping_and_invalid_400`: verifies `reasoning_effort` (`None`->1, `"none"`->1, `"minimal"`->1, `"low"`->1, `"medium"`->4, `"high"`->2, `"xhigh"`->2, `"bogus"`->400 with 0 upstream calls) on chat & responses, and Google `generationConfig.thinkingConfig.thinkingBudget` (`0`->1, `-1`->1, `8192`->4, `8193`->2, `"bad"`->400).
+     - `test_account_missing_model_fails_over_without_penalty_and_pinned_returns_400`: Account A (`acct-a@example.com`) lacks Carbon, Account B (`acct-b@example.com`) has Carbon (`max_failover=0` and `1`): unpinned Carbon (both non-stream and `stream=True`) lands on B (`X-Gemini-Account: acct-b@example.com`), A remains `status == "ok"` with `last_error is None`; pinned to A -> `400` mentioning `"not available on pinned account"`, 0 upstream calls.
+     - `test_empty_catalog_union_returns_503_on_chat_responses_and_google`: empty union -> `503` with 0 upstream calls on all 3 endpoints.
+     - `test_static_mode_and_single_account_mode_preserve_legacy_behavior`: `MultiAccountRuntime.from_config({"accounts": ["acct-a@example.com:4"], "model_catalog": "static"})` serves `MODELS` on `/v1/models`, accepts `gemini-3.6-flash`, falls back on unknown names, and does not pass `route`; single-account (`runtime=None`) behaves identically to `main`.
+  2. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_dynamic_models_server` -> confirm failure.
+  3. Implement dynamic request handling in `gemini_web2api/server.py`.
+  4. Re-run `tests.test_dynamic_models_server` and `tests.test_multi_account_server` -> PASS.
+
+---
+
+### Task S2.4: Update `models.py` Docstring, `README.md`, and `deploy/config.multi.example.json`
+
+- **Phase:** Phase S2 (`s2-server`)
+- **Depends on:** S2.1, S2.3
+- **Difficulty:** Easy
+- **ACs:** AC-9
+- **Files:**
+  - Modify: `gemini_web2api/models.py` (docstring note only; `MODELS` and `resolve_model` untouched)
+  - Modify: `deploy/config.multi.example.json`
+  - Modify: `README.md`
+  - Modify: `tests/test_dynamic_models_server.py`
+- **Interfaces:**
+  - `deploy/config.multi.example.json`: add `"model_catalog": "dynamic"` and `"model_catalog_ttl_sec": 900` (keep existing fields and `accounts` unchanged so `DeployFilesTests` passes).
+  - `README.md`:
+    - Rewrite the `## Available Models` section to document: dynamic per-account discovery via `otAQ7b` in multi-account mode, canonical name format + catalog aliases (e.g. `gemini-auto`, `gemini-everyday-help` / `gemini-4-hydrogen`, `gemini-deeper-analysis` / `gemini-neon`, `gemini-code-complex-work` / `gemini-carbon`), removal of the 8 legacy hard-coded names (`400`, no alias map), `default_model` (`gemini-auto` in dynamic mode), `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`) & Google `thinkingBudget`, `"static"` escape hatch (`model_catalog: "static"`), and `@think=N` deprecation (ignored in dynamic mode, kept for static/single-account).
+    - Add `model_catalog` and `model_catalog_ttl_sec` rows to the `### Multi-account configuration keys` table, and update `GET /v1/accounts` description with `models`, `catalog_age_sec`, `catalog_error`.
+    - Use ONLY `*@example.com` in any new or edited examples (zero new `@gmail.com` addresses).
+- **TDD Steps:**
+  1. Add `test_deploy_multi_example_and_readme_document_dynamic_catalog` to `tests/test_dynamic_models_server.py`: asserts `deploy/config.multi.example.json` has `"model_catalog": "dynamic"` and `"model_catalog_ttl_sec": 900`; asserts `README.md` documents `model_catalog`, `model_catalog_ttl_sec`, `reasoning_effort`, `gemini-auto`, and `"static"` escape hatch.
+  2. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_dynamic_models_server` -> confirm failure.
+  3. Update `gemini_web2api/models.py`, `deploy/config.multi.example.json`, and `README.md`.
+  4. Run full S2 gate:
+     ```bash
+     env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
+     ```
+     -> ALL tests PASS (existing 97 + all new S2 tests).
+
+---
 <!-- PHASE_3_PLACEHOLDER -->
 <!-- AC_MATRIX_PLACEHOLDER -->
