@@ -6,9 +6,10 @@ import uuid
 import re
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+from urllib.parse import unquote
 
 from .accounts import AccountPool, NoAccountAvailable
-from .config import CONFIG, validate_multi_account_config
+from .config import CONFIG, resolve_dynamic_default_model, validate_multi_account_config
 from .cookiesrc import AuthError, CdpCookieSource, FileCookieSource
 from .models import MODELS, resolve_model
 from .gemini import (
@@ -22,6 +23,15 @@ from .session import AccountSession, EmailMismatch
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
+
+from .catalog import (
+    AccountCatalogs,
+    CatalogModel,
+    ModelSelectionError,
+    Route,
+    parse_thinking,
+    resolve as resolve_catalog_model,
+)
 
 _STREAM_DONE = object()
 
@@ -37,17 +47,26 @@ class MultiAccountRuntime:
         max_failover: int = 1,
         refresh_sec: float = 300.0,
         cookie_source_label: str = "cdp",
+        catalogs: AccountCatalogs | None = None,
+        model_catalog: str | None = None,
+        default_model: str | None = None,
     ) -> None:
         self.pool = pool
         self.sessions = dict(sessions)
         self.max_failover = max(0, int(max_failover))
         self.refresh_sec = float(refresh_sec)
         self.cookie_source_label = cookie_source_label
+        self.catalogs = catalogs
+        self.model_catalog = model_catalog or ("dynamic" if catalogs is not None else "static")
+        self.is_dynamic = self.model_catalog == "dynamic" and self.catalogs is not None
+        self.default_model = default_model or (
+            "gemini-auto" if self.is_dynamic else CONFIG["default_model"]
+        )
         self._stop_event = threading.Event()
         self._refresh_thread: threading.Thread | None = None
 
     @classmethod
-    def from_config(cls, cfg: dict, *, accounts=None) -> "MultiAccountRuntime":
+    def from_config(cls, cfg: dict, *, accounts=None, http_post=None) -> "MultiAccountRuntime":
         if accounts is None:
             accounts = validate_multi_account_config(cfg)
         if not accounts:
@@ -74,16 +93,31 @@ class MultiAccountRuntime:
             acct.email: AccountSession(acct, cookie_source, max_age_sec=refresh_sec)
             for acct in accounts
         }
+        model_catalog = cfg.get("model_catalog", "dynamic")
+        if model_catalog == "dynamic":
+            catalogs = AccountCatalogs(
+                http_post=http_post,
+                ttl_sec=float(cfg.get("model_catalog_ttl_sec", 900)),
+            )
+            default_model = resolve_dynamic_default_model(cfg)
+        else:
+            catalogs = None
+            default_model = cfg.get("default_model", CONFIG["default_model"])
         return cls(
             pool,
             sessions,
             max_failover=int(cfg.get("max_failover", 1)),
             refresh_sec=refresh_sec,
             cookie_source_label=label,
+            catalogs=catalogs,
+            model_catalog=model_catalog,
+            default_model=default_model,
         )
 
     def _refresh_loop(self) -> None:
         interval = max(0.1, self.refresh_sec)
+        if self.is_dynamic and not self._stop_event.is_set():
+            self.refresh_once()
         while not self._stop_event.wait(interval):
             self.refresh_once()
 
@@ -103,20 +137,76 @@ class MultiAccountRuntime:
         for email, sess in self.sessions.items():
             current_status = status_by_email.get(email)
             try:
-                sess.info(force=True)
+                sinfo = sess.info(force=True)
             except EmailMismatch as e:
                 self.pool.mark_invalid(email, str(e))
                 log(f"Account refresh mismatch for {email}: {e}")
             except Exception as e:
                 log(f"Account refresh warning for {email}: {type(e).__name__}")
             else:
-                if current_status == "invalid":
+                session_rejected = False
+                if self.is_dynamic:
+                    try:
+                        self.catalogs.refresh(email, sinfo)
+                    except Exception as e:
+                        safe_err = f"{type(e).__name__}: {e}"
+                        log(f"Catalog refresh failed for {email}: {safe_err}")
+                        if getattr(e, "session_rejected", False):
+                            session_rejected = True
+                            self.pool.mark_invalid(email, safe_err)
+                if not session_rejected and current_status == "invalid":
                     self.pool.mark_ok(email)
+
+        if self.is_dynamic:
+            union = self.catalogs.union()
+            if union:
+                try:
+                    resolve_catalog_model(self.default_model, union)
+                except ModelSelectionError as e:
+                    log(
+                        f"Configured default_model {self.default_model!r} is not in discovered catalog: {e}"
+                    )
 
     def stop(self) -> None:
         self._stop_event.set()
         if self._refresh_thread is not None and self._refresh_thread.is_alive():
             self._refresh_thread.join(timeout=5)
+
+
+def _strip_legacy_think_suffix(raw_model: str) -> str:
+    if "@think=" in raw_model:
+        base, _suffix = raw_model.rsplit("@think=", 1)
+        log(f"Ignoring legacy @think suffix on model {raw_model!r} in dynamic catalog mode")
+        return base
+    return raw_model
+
+
+def _parse_google_thinking_budget(req: dict) -> int:
+    gen_cfg = req.get("generationConfig")
+    if not isinstance(gen_cfg, dict):
+        return parse_thinking(None)
+    think_cfg = gen_cfg.get("thinkingConfig")
+    if not isinstance(think_cfg, dict):
+        return parse_thinking(None)
+    budget = think_cfg.get("thinkingBudget")
+    if budget is None:
+        return parse_thinking(None)
+    if isinstance(budget, bool) or not isinstance(budget, int):
+        raise ValueError(f"invalid thinkingBudget: {budget!r} (expected integer)")
+    if budget <= 0:
+        return parse_thinking("low")
+    if budget <= 8192:
+        return parse_thinking("medium")
+    return parse_thinking("high")
+
+
+def _extract_responses_effort(req: dict):
+    if "reasoning_effort" in req and req["reasoning_effort"] is not None:
+        return req["reasoning_effort"]
+    reasoning = req.get("reasoning")
+    if isinstance(reasoning, dict):
+        return reasoning.get("effort")
+    return None
 
 
 def _format_account_state(rt: MultiAccountRuntime, email: str) -> str:
@@ -209,14 +299,69 @@ class GeminiHandler(BaseHTTPRequestHandler):
             extra_headers={"X-Gemini-Account": email},
         )
 
-    def _execute_pooled(self, pin: str | None, action):
+    def _prepare_dynamic_request(
+        self,
+        rt: MultiAccountRuntime,
+        raw_model,
+        *,
+        effort=None,
+        thinking_budget_req: dict | None = None,
+    ) -> tuple[str, int] | None:
+        if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
+            raw_model = rt.default_model
+        if not isinstance(raw_model, str):
+            self.send_json(
+                {"error": {"code": "invalid_request", "message": "model must be a string"}},
+                400,
+            )
+            return None
+        requested_name = _strip_legacy_think_suffix(raw_model)
+        try:
+            if thinking_budget_req is not None:
+                thinking = _parse_google_thinking_budget(thinking_budget_req)
+            else:
+                thinking = parse_thinking(effort)
+        except ValueError as e:
+            self.send_json(
+                {"error": {"code": "invalid_request", "message": str(e)}},
+                400,
+            )
+            return None
+        try:
+            resolve_catalog_model(requested_name, rt.catalogs.union())
+        except ModelSelectionError as e:
+            if e.unavailable:
+                self.send_json(
+                    {"error": {"code": "models_unavailable", "message": str(e)}},
+                    503,
+                )
+            else:
+                self.send_json(
+                    {"error": {"code": "invalid_request", "message": str(e)}},
+                    400,
+                )
+            return None
+        return requested_name, thinking
+
+    def _execute_pooled(
+        self,
+        pin: str | None,
+        action,
+        *,
+        requested_model: str | None = None,
+        thinking: int | None = None,
+    ):
         rt: MultiAccountRuntime = self.server.runtime
+        dynamic = rt.is_dynamic and requested_model is not None
         excluded: set[str] = set()
-        attempts = 1 if pin else 1 + rt.max_failover
+        max_upstream_attempts = 1 if pin else 1 + rt.max_failover
+        upstream_attempts = 0
+        model_skips = 0
+        max_model_skips = len(rt.sessions)
         last_err: Exception | None = None
         last_email: str | None = None
 
-        for _ in range(attempts):
+        while upstream_attempts < max_upstream_attempts:
             try:
                 lease_cm = rt.pool.lease(pin=pin, exclude=frozenset(excluded))
             except ValueError as e:
@@ -233,12 +378,54 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
             with lease_cm as lease:
                 email = lease.account.email
+                route = None
+                canonical_name = None
+                if dynamic:
+                    try:
+                        acct_model = resolve_catalog_model(
+                            requested_model, rt.catalogs.models(email)
+                        )
+                    except ModelSelectionError:
+                        if pin:
+                            self.send_json(
+                                {
+                                    "error": {
+                                        "code": "invalid_request",
+                                        "message": f"model {requested_model!r} not available on pinned account {email}",
+                                    }
+                                },
+                                400,
+                                extra_headers={"X-Gemini-Account": email},
+                            )
+                            return None
+                        excluded.add(email)
+                        model_skips += 1
+                        if model_skips > max_model_skips:
+                            self.send_json(
+                                {
+                                    "error": {
+                                        "code": "no_account_available",
+                                        "message": f"no account currently supports model {requested_model!r}",
+                                    }
+                                },
+                                503,
+                            )
+                            return None
+                        continue
+                    route = Route(model=acct_model, thinking=thinking if thinking is not None else 1)
+                    canonical_name = acct_model.name
+
+                upstream_attempts += 1
                 last_email = email
                 sess = rt.sessions[email]
                 try:
                     sinfo = sess.info()
-                    result = action(sinfo, sess.merge_set_cookies)
-                    return result, email
+                    result = (
+                        action(sinfo, sess.merge_set_cookies, route)
+                        if dynamic
+                        else action(sinfo, sess.merge_set_cookies)
+                    )
+                    return (result, email, canonical_name) if dynamic else (result, email)
                 except EmailMismatch as e:
                     lease.fail("auth", str(e))
                     excluded.add(email)
@@ -250,8 +437,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 except (AuthError, UpstreamAuthError) as e:
                     try:
                         sinfo = sess.info(force=True)
-                        result = action(sinfo, sess.merge_set_cookies)
-                        return result, email
+                        result = (
+                            action(sinfo, sess.merge_set_cookies, route)
+                            if dynamic
+                            else action(sinfo, sess.merge_set_cookies)
+                        )
+                        return (result, email, canonical_name) if dynamic else (result, email)
                     except (EmailMismatch, AuthError, UpstreamAuthError) as e2:
                         lease.fail("auth", str(e2))
                         excluded.add(email)
@@ -301,14 +492,26 @@ class GeminiHandler(BaseHTTPRequestHandler):
         )
         return None
 
-    def _stream_pooled(self, pin: str | None, make_stream, emit_stream):
+    def _stream_pooled(
+        self,
+        pin: str | None,
+        make_stream,
+        emit_stream,
+        *,
+        requested_model: str | None = None,
+        thinking: int | None = None,
+    ):
         rt: MultiAccountRuntime = self.server.runtime
+        dynamic = rt.is_dynamic and requested_model is not None
         excluded: set[str] = set()
-        attempts = 1 if pin else 1 + rt.max_failover
+        max_upstream_attempts = 1 if pin else 1 + rt.max_failover
+        upstream_attempts = 0
+        model_skips = 0
+        max_model_skips = len(rt.sessions)
         last_err: Exception | None = None
         last_email: str | None = None
 
-        for _ in range(attempts):
+        while upstream_attempts < max_upstream_attempts:
             try:
                 lease_cm = rt.pool.lease(pin=pin, exclude=frozenset(excluded))
             except ValueError as e:
@@ -325,12 +528,54 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
             with lease_cm as lease:
                 email = lease.account.email
+                route = None
+                canonical_name = None
+                if dynamic:
+                    try:
+                        acct_model = resolve_catalog_model(
+                            requested_model, rt.catalogs.models(email)
+                        )
+                    except ModelSelectionError:
+                        if pin:
+                            self.send_json(
+                                {
+                                    "error": {
+                                        "code": "invalid_request",
+                                        "message": f"model {requested_model!r} not available on pinned account {email}",
+                                    }
+                                },
+                                400,
+                                extra_headers={"X-Gemini-Account": email},
+                            )
+                            return
+                        excluded.add(email)
+                        model_skips += 1
+                        if model_skips > max_model_skips:
+                            self.send_json(
+                                {
+                                    "error": {
+                                        "code": "no_account_available",
+                                        "message": f"no account currently supports model {requested_model!r}",
+                                    }
+                                },
+                                503,
+                            )
+                            return
+                        continue
+                    route = Route(model=acct_model, thinking=thinking if thinking is not None else 1)
+                    canonical_name = acct_model.name
+
+                upstream_attempts += 1
                 last_email = email
                 sess = rt.sessions[email]
 
                 def _prime(force: bool = False):
                     sinfo = sess.info(force=force)
-                    gen = make_stream(sinfo, sess.merge_set_cookies)
+                    gen = (
+                        make_stream(sinfo, sess.merge_set_cookies, route)
+                        if dynamic
+                        else make_stream(sinfo, sess.merge_set_cookies)
+                    )
                     first_delta = next(gen, _STREAM_DONE)
                     return first_delta, gen
 
@@ -390,7 +635,10 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
                 try:
                     self._start_sse(extra_headers={"X-Gemini-Account": email})
-                    emit_stream(first_delta, gen)
+                    if dynamic:
+                        emit_stream(first_delta, gen, canonical_name)
+                    else:
+                        emit_stream(first_delta, gen)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 except UpstreamRateLimited as e:
@@ -487,21 +735,64 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 if rt is None:
                     self.send_json({"error": "not found"}, 404)
                 else:
-                    self.send_json({"object": "list", "data": rt.pool.snapshot()}, 200)
-            elif self.path == "/v1/models":
-                self.send_json({"object": "list", "data": [
-                    {"id": n, "object": "model", "created": 1700000000,
-                     "owned_by": "google", "description": c["desc"]}
-                    for n, c in MODELS.items()
-                ]})
-            elif self.path.startswith("/v1beta/models"):
-                self.send_json({"models": [
-                    {"name": f"models/{n}", "displayName": n, "description": c["desc"],
-                     "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
-                    for n, c in MODELS.items()
-                ]})
-            elif self.path == "/":
-                self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
+                    rows = rt.pool.snapshot()
+                    if rt.is_dynamic:
+                        cat_snap = rt.catalogs.snapshot()
+                        enriched = []
+                        for row in rows:
+                            cat_info = cat_snap.get(row["email"], {})
+                            item = dict(row)
+                            item["models"] = cat_info.get("count", 0)
+                            item["catalog_age_sec"] = cat_info.get("age")
+                            item["catalog_error"] = cat_info.get("last_error")
+                            enriched.append(item)
+                        rows = enriched
+                    self.send_json({"object": "list", "data": rows}, 200)
+            elif path_no_query == "/v1/models":
+                if rt is not None and rt.is_dynamic:
+                    self.send_json({"object": "list", "data": [
+                        {
+                            "id": m.name,
+                            "object": "model",
+                            "created": 1700000000,
+                            "owned_by": "google",
+                            "display_name": m.display,
+                            "description": m.category,
+                        }
+                        for m in rt.catalogs.union()
+                    ]})
+                else:
+                    self.send_json({"object": "list", "data": [
+                        {"id": n, "object": "model", "created": 1700000000,
+                         "owned_by": "google", "description": c["desc"]}
+                        for n, c in MODELS.items()
+                    ]})
+            elif path_no_query.startswith("/v1beta/models"):
+                if rt is not None and rt.is_dynamic:
+                    self.send_json({"models": [
+                        {
+                            "name": f"models/{m.name}",
+                            "displayName": m.display,
+                            "description": m.category,
+                            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                        }
+                        for m in rt.catalogs.union()
+                    ]})
+                else:
+                    self.send_json({"models": [
+                        {"name": f"models/{n}", "displayName": n, "description": c["desc"],
+                         "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
+                        for n, c in MODELS.items()
+                    ]})
+            elif path_no_query == "/":
+                if rt is not None and rt.is_dynamic:
+                    self.send_json({
+                        "status": "ok",
+                        "version": __version__,
+                        "models": [m.name for m in rt.catalogs.union()],
+                    })
+                else:
+                    self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
             else:
                 self.send_json({"error": "not found"}, 404)
         except (BrokenPipeError, ConnectionResetError):
@@ -541,11 +832,29 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
         rt = getattr(self.server, "runtime", None)
         pin = self._extract_pin(req) if rt is not None else None
-        model_name, model_id, think_mode, err, extra_fields = resolve_model(
-            req.get("model", CONFIG["default_model"]))
-        if err:
-            self.send_json({"error": {"message": err}}, 400)
-            return
+        is_dynamic = rt is not None and rt.is_dynamic
+        requested_model = None
+        thinking = None
+        model_name = None
+        model_id = None
+        think_mode = None
+        extra_fields = None
+
+        if is_dynamic:
+            prep = self._prepare_dynamic_request(
+                rt, req.get("model"), effort=req.get("reasoning_effort")
+            )
+            if prep is None:
+                return
+            requested_model, thinking = prep
+        else:
+            default_model = rt.default_model if rt is not None else CONFIG["default_model"]
+            model_name, model_id, think_mode, err, extra_fields = resolve_model(
+                req.get("model", default_model)
+            )
+            if err:
+                self.send_json({"error": {"message": err}}, 400)
+                return
 
         tools = req.get("tools")
         tool_choice = req.get("tool_choice", "auto")
@@ -560,6 +869,59 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         if rt is not None:
             if stream and (not tools or tool_choice == "none"):
+                if is_dynamic:
+                    def _make_chat_stream(sinfo, on_set_cookie, route):
+                        file_refs = _upload_images(images, session=sinfo)
+                        return generate_stream(
+                            prompt,
+                            route.model.number,
+                            route.thinking,
+                            file_refs,
+                            None,
+                            session=sinfo,
+                            on_set_cookie=on_set_cookie,
+                            route=route,
+                        )
+
+                    def _emit_chat_stream(first_delta, gen, resolved_model_name):
+                        first_chunk = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": int(time.time()),
+                            "model": resolved_model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"role": "assistant"},
+                                "finish_reason": None,
+                            }],
+                        }
+                        self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
+                        self.wfile.flush()
+                        if first_delta is not _STREAM_DONE:
+                            chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                                     "model": resolved_model_name, "choices": [{"index": 0, "delta": {"content": first_delta}, "finish_reason": None}]}
+                            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                            self.wfile.flush()
+                            for delta in gen:
+                                chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                                         "model": resolved_model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
+                                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                                self.wfile.flush()
+                        end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                               "model": resolved_model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                        self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+
+                    self._stream_pooled(
+                        pin,
+                        _make_chat_stream,
+                        _emit_chat_stream,
+                        requested_model=requested_model,
+                        thinking=thinking,
+                    )
+                    return
+
                 def _make_chat_stream(sinfo, on_set_cookie):
                     file_refs = _upload_images(images, session=sinfo)
                     return generate_stream(
@@ -605,23 +967,48 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self._stream_pooled(pin, _make_chat_stream, _emit_chat_stream)
                 return
 
-            def _run_chat(sinfo, on_set_cookie):
-                file_refs = _upload_images(images, session=sinfo)
-                return generate(
-                    prompt,
-                    model_id,
-                    think_mode,
-                    file_refs,
-                    extra_fields,
-                    session=sinfo,
-                    on_set_cookie=on_set_cookie,
-                )
+            if is_dynamic:
+                def _run_chat(sinfo, on_set_cookie, route):
+                    file_refs = _upload_images(images, session=sinfo)
+                    return generate(
+                        prompt,
+                        route.model.number,
+                        route.thinking,
+                        file_refs,
+                        None,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                        route=route,
+                    )
 
-            pooled = self._execute_pooled(pin, _run_chat)
-            if pooled is None:
-                return
-            text, account_email = pooled
-            extra_headers = {"X-Gemini-Account": account_email}
+                pooled = self._execute_pooled(
+                    pin,
+                    _run_chat,
+                    requested_model=requested_model,
+                    thinking=thinking,
+                )
+                if pooled is None:
+                    return
+                text, account_email, model_name = pooled
+                extra_headers = {"X-Gemini-Account": account_email}
+            else:
+                def _run_chat(sinfo, on_set_cookie):
+                    file_refs = _upload_images(images, session=sinfo)
+                    return generate(
+                        prompt,
+                        model_id,
+                        think_mode,
+                        file_refs,
+                        extra_fields,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                    )
+
+                pooled = self._execute_pooled(pin, _run_chat)
+                if pooled is None:
+                    return
+                text, account_email = pooled
+                extra_headers = {"X-Gemini-Account": account_email}
         else:
             try:
                 file_refs = _upload_images(images)
@@ -700,11 +1087,29 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
         rt = getattr(self.server, "runtime", None)
         pin = self._extract_pin(req) if rt is not None else None
-        model_name, model_id, think_mode, err, extra_fields = resolve_model(
-            req.get("model", CONFIG["default_model"]))
-        if err:
-            self.send_json({"error": {"message": err}}, 400)
-            return
+        is_dynamic = rt is not None and rt.is_dynamic
+        requested_model = None
+        thinking = None
+        model_name = None
+        model_id = None
+        think_mode = None
+        extra_fields = None
+
+        if is_dynamic:
+            prep = self._prepare_dynamic_request(
+                rt, req.get("model"), effort=_extract_responses_effort(req)
+            )
+            if prep is None:
+                return
+            requested_model, thinking = prep
+        else:
+            default_model = rt.default_model if rt is not None else CONFIG["default_model"]
+            model_name, model_id, think_mode, err, extra_fields = resolve_model(
+                req.get("model", default_model)
+            )
+            if err:
+                self.send_json({"error": {"message": err}}, 400)
+                return
 
         input_items = req.get("input", [])
         tools = req.get("tools")
@@ -757,23 +1162,48 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         extra_headers = None
         if rt is not None:
-            def _run_responses(sinfo, on_set_cookie):
-                file_refs = _upload_images(images, session=sinfo)
-                return generate(
-                    prompt,
-                    model_id,
-                    think_mode,
-                    file_refs,
-                    extra_fields,
-                    session=sinfo,
-                    on_set_cookie=on_set_cookie,
-                )
+            if is_dynamic:
+                def _run_responses(sinfo, on_set_cookie, route):
+                    file_refs = _upload_images(images, session=sinfo)
+                    return generate(
+                        prompt,
+                        route.model.number,
+                        route.thinking,
+                        file_refs,
+                        None,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                        route=route,
+                    )
 
-            pooled = self._execute_pooled(pin, _run_responses)
-            if pooled is None:
-                return
-            text, account_email = pooled
-            extra_headers = {"X-Gemini-Account": account_email}
+                pooled = self._execute_pooled(
+                    pin,
+                    _run_responses,
+                    requested_model=requested_model,
+                    thinking=thinking,
+                )
+                if pooled is None:
+                    return
+                text, account_email, model_name = pooled
+                extra_headers = {"X-Gemini-Account": account_email}
+            else:
+                def _run_responses(sinfo, on_set_cookie):
+                    file_refs = _upload_images(images, session=sinfo)
+                    return generate(
+                        prompt,
+                        model_id,
+                        think_mode,
+                        file_refs,
+                        extra_fields,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                    )
+
+                pooled = self._execute_pooled(pin, _run_responses)
+                if pooled is None:
+                    return
+                text, account_email = pooled
+                extra_headers = {"X-Gemini-Account": account_email}
         else:
             try:
                 file_refs = _upload_images(images)
@@ -947,12 +1377,29 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
         rt = getattr(self.server, "runtime", None)
         pin = self._extract_pin(req) if rt is not None else None
+        is_dynamic = rt is not None and rt.is_dynamic
         m = re.match(r'/v1beta/models/([^:?]+)', self.path)
-        model_name = m.group(1) if m else CONFIG["default_model"]
-        model_name, model_id, think_mode, err, extra_fields = resolve_model(model_name)
-        if err:
-            self.send_json({"error": {"message": err}}, 400)
-            return
+        raw_model = unquote(m.group(1)) if m else None
+        requested_model = None
+        thinking = None
+        model_name = None
+        model_id = None
+        think_mode = None
+        extra_fields = None
+
+        if is_dynamic:
+            prep = self._prepare_dynamic_request(rt, raw_model, thinking_budget_req=req)
+            if prep is None:
+                return
+            requested_model, thinking = prep
+        else:
+            default_model = rt.default_model if rt is not None else CONFIG["default_model"]
+            model_name, model_id, think_mode, err, extra_fields = resolve_model(
+                raw_model or default_model
+            )
+            if err:
+                self.send_json({"error": {"message": err}}, 400)
+                return
 
         tool_config = req.get("toolConfig", {})
         fc_mode = tool_config.get("functionCallingConfig", {}).get("mode", "AUTO")
@@ -962,11 +1409,66 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.send_json({"error": {"message": "empty content"}}, 400)
             return
 
-        log(f"Google API: model={model_name} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
+        log_model = requested_model if is_dynamic else model_name
+        log(f"Google API: model={log_model} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
         extra_headers = None
 
         if rt is not None:
             if stream and not has_tools:
+                if is_dynamic:
+                    def _make_google_stream(sinfo, on_set_cookie, route):
+                        file_refs = _upload_images(images, session=sinfo)
+                        return generate_stream(
+                            prompt,
+                            route.model.number,
+                            route.thinking,
+                            file_refs,
+                            None,
+                            session=sinfo,
+                            on_set_cookie=on_set_cookie,
+                            route=route,
+                        )
+
+                    def _emit_google_stream(first_delta, gen, resolved_model_name):
+                        full_text = ""
+
+                        def _write_delta(delta):
+                            nonlocal full_text
+                            if not delta:
+                                return
+                            full_text += delta
+                            chunk_obj = {
+                                "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
+                                "modelVersion": resolved_model_name,
+                            }
+                            self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                            self.wfile.flush()
+
+                        if first_delta is not _STREAM_DONE:
+                            _write_delta(first_delta)
+                            for delta in gen:
+                                _write_delta(delta)
+                        final_chunk = {
+                            "candidates": [{"finishReason": "STOP", "index": 0}],
+                            "usageMetadata": {
+                                "promptTokenCount": len(prompt) // 4,
+                                "candidatesTokenCount": len(full_text) // 4,
+                                "totalTokenCount": (len(prompt) + len(full_text)) // 4,
+                            },
+                            "modelVersion": resolved_model_name,
+                        }
+                        self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+
+                    self._stream_pooled(
+                        pin,
+                        _make_google_stream,
+                        _emit_google_stream,
+                        requested_model=requested_model,
+                        thinking=thinking,
+                    )
+                    return
+
                 def _make_google_stream(sinfo, on_set_cookie):
                     file_refs = _upload_images(images, session=sinfo)
                     return generate_stream(
@@ -1013,23 +1515,48 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self._stream_pooled(pin, _make_google_stream, _emit_google_stream)
                 return
 
-            def _run_google(sinfo, on_set_cookie):
-                file_refs = _upload_images(images, session=sinfo)
-                return generate(
-                    prompt,
-                    model_id,
-                    think_mode,
-                    file_refs,
-                    extra_fields,
-                    session=sinfo,
-                    on_set_cookie=on_set_cookie,
-                )
+            if is_dynamic:
+                def _run_google(sinfo, on_set_cookie, route):
+                    file_refs = _upload_images(images, session=sinfo)
+                    return generate(
+                        prompt,
+                        route.model.number,
+                        route.thinking,
+                        file_refs,
+                        None,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                        route=route,
+                    )
 
-            pooled = self._execute_pooled(pin, _run_google)
-            if pooled is None:
-                return
-            text, account_email = pooled
-            extra_headers = {"X-Gemini-Account": account_email}
+                pooled = self._execute_pooled(
+                    pin,
+                    _run_google,
+                    requested_model=requested_model,
+                    thinking=thinking,
+                )
+                if pooled is None:
+                    return
+                text, account_email, model_name = pooled
+                extra_headers = {"X-Gemini-Account": account_email}
+            else:
+                def _run_google(sinfo, on_set_cookie):
+                    file_refs = _upload_images(images, session=sinfo)
+                    return generate(
+                        prompt,
+                        model_id,
+                        think_mode,
+                        file_refs,
+                        extra_fields,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                    )
+
+                pooled = self._execute_pooled(pin, _run_google)
+                if pooled is None:
+                    return
+                text, account_email = pooled
+                extra_headers = {"X-Gemini-Account": account_email}
         else:
             try:
                 file_refs = _upload_images(images)

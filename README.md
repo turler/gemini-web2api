@@ -86,6 +86,31 @@ Supports Google native API endpoints:
 
 ## Available Models
 
+### Multi-account mode (dynamic model catalog — default)
+
+In multi-account mode (`"model_catalog": "dynamic"`), the gateway discovers each configured account's real Gemini Web model picker catalog via RPC `otAQ7b` on startup and on every session refresh.
+
+- **`GET /v1/models`**, **`GET /v1beta/models`**, and **`GET /`** list only the discovered canonical model names (the union across configured accounts).
+- **Canonical names & catalog aliases**: each discovered entry gets a canonical `gemini-<slug(display)>` name plus aliases derived from its internal model id, category, and display name (for example):
+
+| Canonical name (`GET /v1/models`) | Example catalog aliases accepted | Category |
+|---|---|---|
+| `gemini-auto` | `auto`, internal model id | `Auto` |
+| `gemini-everyday-help` | `gemini-4-hydrogen`, `4-hydrogen`, `everyday-help`, internal id | `4 Hydrogen` |
+| `gemini-deeper-analysis` | `gemini-neon`, `neon`, `deeper-analysis`, internal id | `Neon` |
+| `gemini-code-complex-work` | `gemini-carbon`, `carbon`, `code-complex-work`, internal id | `Carbon` |
+
+- **Default model**: when a request omits `"model"`, dynamic mode defaults to `gemini-auto` (unless `default_model` is explicitly configured).
+- **Strict validation (old hard-coded names removed)**: unknown, ambiguous, or legacy hard-coded names (`gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-thinking`, `gemini-3.5-flash-thinking-lite`, `gemini-3.1-pro`, `gemini-3.1-pro-enhanced`, `gemini-flash-lite`) are rejected with HTTP `400` listing the available canonical names (no legacy alias map and no silent fallback). If no account has a discovered catalog yet, requests return HTTP `503`.
+- **Per-account availability**: if a leased account's catalog does not include the requested model, unpinned requests fail over to another account without penalizing the first account; pinned requests return HTTP `400`.
+- **Thinking depth**:
+  - OpenAI `/v1/chat/completions` and `/v1/responses`: pass `reasoning_effort` (or `reasoning.effort` on `/v1/responses`) with `"none"`, `"minimal"`, `"low"` (default), `"medium"`, `"high"`, or `"xhigh"`. Any other value returns HTTP `400`.
+  - Google `/v1beta/models/{model}:generateContent` / `:streamGenerateContent`: pass `generationConfig.thinkingConfig.thinkingBudget` (`<= 0` → low, `<= 8192` → medium, `> 8192` → high; non-integer → HTTP `400`).
+  - The legacy `@think=N` suffix is deprecated and ignored in dynamic mode (stripped with a single log warning).
+- **Static escape hatch**: set `"model_catalog": "static"` in multi-account config to restore the legacy static table below.
+
+### Single-account mode (and `"model_catalog": "static"`)
+
 | Model | Description | Output |
 |-------|-------------|--------|
 | `gemini-3.6-flash` | All-around model (latest) | ~12k chars |
@@ -96,7 +121,7 @@ Supports Google native API endpoints:
 | `gemini-auto` | Auto model selection | varies |
 | `gemini-flash-lite` | Fastest answers, lightweight | ~10k chars |
 
-### Thinking Depth
+#### Thinking Depth (single-account / static mode)
 
 Append `@think=N` to any model name:
 
@@ -205,6 +230,8 @@ See [`deploy/config.multi.example.json`](deploy/config.multi.example.json) for a
 | `cookie_refresh_sec` | `300` | In-memory cache TTL and background refresh interval (seconds) for cookies and per-account session tokens. |
 | `acquire_timeout_sec` | `120` | Maximum seconds a request waits for a busy account slot before returning `503`. |
 | `max_failover` | `1` | Maximum additional accounts tried on rate-limit or auth failures before the first byte is sent (unpinned requests only). |
+| `model_catalog` | `"dynamic"` | `"dynamic"` (discover per-account models via `otAQ7b`, reject unknown/legacy names with `400`) or `"static"` (legacy hard-coded `MODELS` table escape hatch). |
+| `model_catalog_ttl_sec` | `900` | Per-account discovered model catalog cache TTL (seconds); positive number. |
 
 In multi-account mode, legacy single-account keys (`auth_user`, `xsrf_token`, non-default `gemini_bl`) are ignored with a startup warning.
 
@@ -227,7 +254,7 @@ In multi-account mode, legacy single-account keys (`auth_user`, `xsrf_token`, no
 
 ### Status endpoints and error codes
 
-- `GET /v1/accounts` (requires API key when `api_keys` is configured): returns `{"object": "list", "data": [...]}` with per-account `email`, `u`, `status` (`ok` | `cooldown` | `invalid`), `in_flight`, `cooldown_remaining_sec`, `last_error`, and `last_ok_age_sec` (never cookies). Returns `404` in single-account mode.
+- `GET /v1/accounts` (requires API key when `api_keys` is configured): returns `{"object": "list", "data": [...]}` with per-account `email`, `u`, `status` (`ok` | `cooldown` | `invalid`), `in_flight`, `cooldown_remaining_sec`, `last_error`, `last_ok_age_sec`, and (in dynamic catalog mode) `models` (count), `catalog_age_sec`, and `catalog_error` (never cookies, tokens, or internal model ids). Returns `404` in single-account mode.
 - `GET /healthz` (no auth required):
   - Multi-account mode: `200 {"ok": true, "accounts_ok": <n>}` when at least one account is `ok`, otherwise `503 {"ok": false, "accounts_ok": 0}`.
   - Single-account mode: `200 {"ok": true}`.
