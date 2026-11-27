@@ -2,13 +2,17 @@ import http.client
 from email.message import Message
 import io
 import json
+import os
+import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs
 
+from gemini_web2api import __main__ as cli_main
 from gemini_web2api.accounts import Account, AccountPool
-from gemini_web2api.config import CONFIG
+from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
 from gemini_web2api.cookiesrc import AuthError
 from gemini_web2api.gemini import UpstreamAuthError, UpstreamRateLimited
 from gemini_web2api.server import GeminiHandler, MultiAccountRuntime, ThreadedServer
@@ -660,6 +664,65 @@ class MultiAccountServerTests(unittest.TestCase):
         rows2 = {row["email"]: row for row in rt.pool.snapshot()}
         self.assertEqual(rows2["a@gmail.com"]["status"], "invalid")
         self.assertIn("expected a@gmail.com", rows2["a@gmail.com"]["last_error"])
+
+
+class MainStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.original_config = dict(CONFIG)
+        CONFIG.clear()
+        CONFIG.update(DEFAULT_CONFIG)
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self.original_config)
+
+    def _write_temp_config(self, data: dict) -> str:
+        fd, path = tempfile.mkstemp(suffix=".json")
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        return path
+
+    def test_main_exits_nonzero_on_invalid_or_forbidden_accounts(self):
+        cfg_path = self._write_temp_config({
+            "host": "127.0.0.1",
+            "port": 0,
+            "cookie_source": "cdp",
+            "accounts": ["blocked-demo@gmail.com:0"],
+        })
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["gemini_web2api", "--config", cfg_path]), \
+             mock.patch.object(ThreadedServer, "serve_forever", side_effect=AssertionError("should not start server")), \
+             mock.patch("sys.stderr", stderr_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                cli_main.main()
+
+        self.assertNotEqual(ctx.exception.code, 0)
+        self.assertIn("blocked-demo@gmail.com", stderr_buf.getvalue())
+
+    def test_main_prints_accounts_and_cookie_source_never_cookies(self):
+        cfg_path = self._write_temp_config({
+            "host": "127.0.0.1",
+            "port": 0,
+            "cookie_source": "cdp",
+            "cdp_url": "http://127.0.0.1:19222",
+            "cookie_refresh_sec": 300,
+            "accounts": ["a@gmail.com:4", "b@gmail.com:2"],
+        })
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["gemini_web2api", "--config", cfg_path]), \
+             mock.patch.object(ThreadedServer, "serve_forever", return_value=None), \
+             mock.patch("sys.stdout", stdout_buf), \
+             mock.patch("sys.stderr", stderr_buf):
+            cli_main.main()
+
+        out = stdout_buf.getvalue()
+        self.assertIn("a@gmail.com (/u/4)", out)
+        self.assertIn("b@gmail.com (/u/2)", out)
+        self.assertIn("cdp (http://127.0.0.1:19222)", out)
+        self.assertNotIn("__Secure-1PSID", out)
+        self.assertNotIn("SAPISID", out)
 
 
 if __name__ == "__main__":
