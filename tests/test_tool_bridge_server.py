@@ -714,6 +714,125 @@ class ChatToolBridgeServerTests(_ServerTestBase):
         self.assertIn("Your previous reply could not be used", calls[1][2])
         self.assertIn('expected a tool call for "done", got plain text', calls[1][2])
 
+    def test_dynamic_catalog_bridge_retry_pins_route_across_catalog_change(self):
+        fixture_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "fixtures", "otAQ7b_answer.txt"
+        )
+        with open(fixture_path, "r", encoding="utf-8") as f:
+            fixture_text = f.read()
+
+        def _make_otAQ7b(entries):
+            status = [None] * 18
+            status[14] = 1000
+            status[15] = entries
+            status[16] = []
+            status[17] = []
+            frame = [["wrb.fr", "otAQ7b", json.dumps(status), None, None, None, "generic"]]
+            return ")]}'\n\n" + json.dumps(frame)
+
+        # Replacement catalog where gemini-4-hydrogen is absent (would 400 if re-resolved)
+        # and only an unrelated model exists.
+        other_entry = [None] * 18
+        other_entry[0] = "9999999999999999"
+        other_entry[1] = "Other Task"
+        other_entry[11] = "Gemini 9 Other"
+        other_entry[17] = 99
+        removed_catalog_text = _make_otAQ7b([other_entry])
+
+        # Second scenario: same alias resolves to a different model_id & number after refresh.
+        mutated_catalog_text = fixture_text.replace("56fdd199312815e2", "aaaaaaaaaaaaaaaa")
+
+        for label, next_catalog_text in [
+            ("model_removed_between_attempts", removed_catalog_text),
+            ("model_id_changed_between_attempts", mutated_catalog_text),
+        ]:
+            with self.subTest(label=label):
+                clock = _FakeClock()
+                acct_a = Account("acct-a@example.com", 0)
+                acct_b = Account("acct-b@example.com", 1)
+                pool = AccountPool(
+                    [acct_a, acct_b],
+                    max_concurrency=2,
+                    cooldown_sec=60.0,
+                    acquire_timeout_sec=5.0,
+                    clock=clock,
+                )
+                sess_a = _FakeSession(acct_a, "A")
+                sess_b = _FakeSession(acct_b, "B")
+                sessions = {"acct-a@example.com": sess_a, "acct-b@example.com": sess_b}
+                catalog_body = [fixture_text]
+                catalogs = AccountCatalogs(
+                    http_post=lambda url, headers, body: (200, catalog_body[0]),
+                    clock=clock,
+                    ttl_sec=900.0,
+                )
+                rt = MultiAccountRuntime(
+                    pool,
+                    sessions,
+                    max_failover=1,
+                    refresh_sec=300.0,
+                    cookie_source_label="cdp (http://127.0.0.1:19222)",
+                    catalogs=catalogs,
+                    model_catalog="dynamic",
+                )
+                rt.refresh_once()
+                port = self._start_server(rt)
+
+                replies = iter([
+                    "Sure.",
+                    '{"tool_calls":[{"name":"done","arguments":{}}]}',
+                    '{"tool_calls":[{"name":"done","arguments":{"answer":"ok","document":{"title":"T","body":"B"}}}]}',
+                ])
+                calls: list[tuple[str, Route, int, int]] = []
+
+                def fake_generate(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, route=None):
+                    email = session.account.email
+                    calls.append((email, route, model_id, think_mode))
+                    if len(calls) == 1:
+                        # Mutate/refresh the catalog between attempt 1 and attempt 2.
+                        catalog_body[0] = next_catalog_text
+                        rt.catalogs.refresh(email, sessions[email].info())
+                    return next(replies)
+
+                from gemini_web2api.catalog import resolve as real_resolve
+
+                with (
+                    mock.patch("gemini_web2api.server.generate", side_effect=fake_generate),
+                    mock.patch(
+                        "gemini_web2api.server.resolve_catalog_model",
+                        wraps=real_resolve,
+                    ) as resolve_spy,
+                ):
+                    status, headers, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {
+                            "model": "gemini-4-hydrogen",
+                            "reasoning_effort": "high",
+                            "messages": [{"role": "user", "content": "Finish now."}],
+                            "tools": [DONE_TOOL],
+                            "tool_choice": {"type": "function", "function": {"name": "done"}},
+                        },
+                    )
+
+                self.assertEqual(status, 200)
+                data = json.loads(body)
+                self.assertEqual(data["model"], "gemini-everyday-help")
+                self.assertEqual(len(calls), 3)
+                # All 3 attempts hit the same account and identical attempt-1 Route.
+                self.assertEqual({c[0] for c in calls}, {calls[0][0]})
+                self.assertEqual(headers.get("X-Gemini-Account"), calls[0][0])
+                self.assertEqual(calls[0][1], calls[1][1])
+                self.assertEqual(calls[0][1], calls[2][1])
+                self.assertEqual(calls[1][1].model.model_id, "56fdd199312815e2")
+                self.assertEqual(calls[2][1].model.model_id, "56fdd199312815e2")
+                self.assertEqual(calls[1][2], calls[0][2])
+                self.assertEqual(calls[1][3], 2)
+                # resolve_catalog_model ran once in _prepare_dynamic_request and once on attempt 1;
+                # attempts 2 and 3 skipped re-resolution completely.
+                self.assertEqual(resolve_spy.call_count, 2)
+
 
 class ResponsesToolBridgeServerTests(_ServerTestBase):
     """AC-7, AC-10 for /v1/responses."""

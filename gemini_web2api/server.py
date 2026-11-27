@@ -365,9 +365,10 @@ class GeminiHandler(BaseHTTPRequestHandler):
         *,
         requested_model: str | None = None,
         thinking: int | None = None,
+        pinned_route: Route | None = None,
     ):
         rt: MultiAccountRuntime = self.server.runtime
-        dynamic = rt.is_dynamic and requested_model is not None
+        dynamic = rt.is_dynamic and (requested_model is not None or pinned_route is not None)
         excluded: set[str] = set()
         max_upstream_attempts = 1 if pin else 1 + rt.max_failover
         upstream_attempts = 0
@@ -396,39 +397,43 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 route = None
                 canonical_name = None
                 if dynamic:
-                    try:
-                        acct_model = resolve_catalog_model(
-                            requested_model, rt.catalogs.models(email)
-                        )
-                    except ModelSelectionError:
-                        if pin:
-                            self.send_json(
-                                {
-                                    "error": {
-                                        "code": "invalid_request",
-                                        "message": f"model {requested_model!r} not available on pinned account {email}",
-                                    }
-                                },
-                                400,
-                                extra_headers={"X-Gemini-Account": email},
+                    if pinned_route is not None:
+                        route = pinned_route
+                        canonical_name = pinned_route.model.name
+                    else:
+                        try:
+                            acct_model = resolve_catalog_model(
+                                requested_model, rt.catalogs.models(email)
                             )
-                            return None
-                        excluded.add(email)
-                        model_skips += 1
-                        if model_skips > max_model_skips:
-                            self.send_json(
-                                {
-                                    "error": {
-                                        "code": "no_account_available",
-                                        "message": f"no account currently supports model {requested_model!r}",
-                                    }
-                                },
-                                503,
-                            )
-                            return None
-                        continue
-                    route = Route(model=acct_model, thinking=thinking if thinking is not None else 1)
-                    canonical_name = acct_model.name
+                        except ModelSelectionError:
+                            if pin:
+                                self.send_json(
+                                    {
+                                        "error": {
+                                            "code": "invalid_request",
+                                            "message": f"model {requested_model!r} not available on pinned account {email}",
+                                        }
+                                    },
+                                    400,
+                                    extra_headers={"X-Gemini-Account": email},
+                                )
+                                return None
+                            excluded.add(email)
+                            model_skips += 1
+                            if model_skips > max_model_skips:
+                                self.send_json(
+                                    {
+                                        "error": {
+                                            "code": "no_account_available",
+                                            "message": f"no account currently supports model {requested_model!r}",
+                                        }
+                                    },
+                                    503,
+                                )
+                                return None
+                            continue
+                        route = Route(model=acct_model, thinking=thinking if thinking is not None else 1)
+                        canonical_name = acct_model.name
 
                 upstream_attempts += 1
                 last_email = email
@@ -694,6 +699,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         google_error: bool = False,
     ):
         chosen_account: str | None = None
+        chosen_route: Route | None = None
         resolved_model = model_name
         cached_file_refs: dict[str | None, list | None] = {}
 
@@ -703,11 +709,15 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return cached_file_refs[key]
 
         def generate_once(cur_prompt: str) -> str:
-            nonlocal chosen_account, resolved_model
+            nonlocal chosen_account, chosen_route, resolved_model
             if rt is not None:
                 attempt_pin = chosen_account if chosen_account is not None else pin
                 if is_dynamic:
+                    attempt_route: Route | None = None
+
                     def _run(sinfo, on_set_cookie, route):
+                        nonlocal attempt_route
+                        attempt_route = route
                         file_refs = _get_file_refs(sinfo.account.email, session=sinfo)
                         return generate(
                             cur_prompt,
@@ -725,11 +735,14 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         _run,
                         requested_model=requested_model,
                         thinking=thinking,
+                        pinned_route=chosen_route,
                     )
                     if pooled is None:
                         raise _PooledResponseSent()
                     text, email, canonical_name = pooled
                     chosen_account = email
+                    if chosen_route is None and attempt_route is not None:
+                        chosen_route = attempt_route
                     resolved_model = canonical_name
                     return text
 
