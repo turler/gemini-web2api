@@ -733,5 +733,192 @@ class ResponsesToolBridgeServerTests(_ServerTestBase):
         self.assertEqual(seen, ["[System instruction]: Follow rules.\n\nSummarize."])
 
 
+class GoogleToolBridgeServerTests(_ServerTestBase):
+    """AC-8, AC-10 for /v1beta/models/{model}:(stream)generateContent."""
+
+    def test_google_tool_bridge_function_call_modes_history_and_502(self):
+        rt, _sa, _sb = self._make_two_account_runtime()
+        port = self._start_server(rt)
+        weather_decl = {
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        }
+        other_decl = {
+            "name": "only_this",
+            "description": "Forced tool",
+            "parameters": {
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "required": ["x"],
+            },
+        }
+
+        # (a) AUTO mode + bridge JSON reply -> functionCall with dict args
+        reply_a = '```json\n{"tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}]}\n```'
+        with mock.patch("gemini_web2api.server.generate", return_value=reply_a):
+            s1, h1, b1 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-3.6-flash:generateContent",
+                {
+                    "contents": [{"role": "user", "parts": [{"text": "Weather in Hanoi?"}]}],
+                    "tools": [{"functionDeclarations": [weather_decl]}],
+                    "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+                },
+            )
+        self.assertEqual(s1, 200)
+        self.assertIn(h1.get("X-Gemini-Account"), {"acct-a@example.com", "acct-b@example.com"})
+        parts1 = json.loads(b1)["candidates"][0]["content"]["parts"]
+        self.assertEqual(parts1, [{"functionCall": {"name": "get_weather", "args": {"city": "Hanoi"}}}])
+        self.assertIsInstance(parts1[0]["functionCall"]["args"], dict)
+
+        # (b) ANY + single allowedFunctionNames forces only_this and filters out get_weather
+        prompts_b = []
+
+        def fake_gen_b(prompt, *args, **kw):
+            prompts_b.append(prompt)
+            return '```json\n{"tool_calls":[{"name":"only_this","arguments":{"x":"ok"}}]}\n```'
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_gen_b):
+            s2, _h2, b2 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-3.6-flash:generateContent",
+                {
+                    "contents": [{"role": "user", "parts": [{"text": "Do it"}]}],
+                    "tools": [{"functionDeclarations": [weather_decl, other_decl]}],
+                    "toolConfig": {
+                        "functionCallingConfig": {
+                            "mode": "ANY",
+                            "allowedFunctionNames": ["only_this"],
+                        }
+                    },
+                },
+            )
+        self.assertEqual(s2, 200)
+        self.assertEqual(len(prompts_b), 1)
+        self.assertIn("- You must return exactly one tool call with name: only_this", prompts_b[0])
+        self.assertNotIn("- name: get_weather", prompts_b[0])
+        parts2 = json.loads(b2)["candidates"][0]["content"]["parts"]
+        self.assertEqual(parts2, [{"functionCall": {"name": "only_this", "args": {"x": "ok"}}}])
+
+        # (c) NONE mode bypasses bridge and sends exact non-tool golden prompt
+        prompts_c = []
+
+        def fake_gen_c(prompt, *args, **kw):
+            prompts_c.append(prompt)
+            return "Plain text response."
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_gen_c):
+            s3, _h3, b3 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-3.6-flash:generateContent",
+                {
+                    "systemInstruction": {"parts": [{"text": "Sys."}]},
+                    "contents": [{"role": "user", "parts": [{"text": "Hi"}]}],
+                    "tools": [{"functionDeclarations": [weather_decl]}],
+                    "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
+                },
+            )
+        self.assertEqual(s3, 200)
+        self.assertEqual(prompts_c, ["Sys.\n\nHi"])
+        parts3 = json.loads(b3)["candidates"][0]["content"]["parts"]
+        self.assertEqual(parts3, [{"text": "Plain text response."}])
+
+        # (d) Multi-turn history with systemInstruction + functionCall + functionResponse
+        prompts_d = []
+
+        def fake_gen_d(prompt, *args, **kw):
+            prompts_d.append(prompt)
+            return "It is 25°C."
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_gen_d):
+            s4, _h4, b4 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-3.6-flash:generateContent",
+                {
+                    "systemInstruction": {"parts": [{"text": "Be concise."}]},
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "Weather in Hanoi?"}]},
+                        {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Hanoi"}}}]},
+                        {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"temp": 25}}}]},
+                    ],
+                    "tools": [{"functionDeclarations": [weather_decl]}],
+                },
+            )
+        self.assertEqual(s4, 200)
+        self.assertEqual(len(prompts_d), 1)
+        self.assertIn("System: Be concise.", prompts_d[0])
+        self.assertIn('Model: [Call Tool: get_weather with Input: {"city":"Hanoi"}]', prompts_d[0])
+        self.assertIn('User: [Tool Result for get_weather]: {"temp":25}', prompts_d[0])
+        parts4 = json.loads(b4)["candidates"][0]["content"]["parts"]
+        self.assertEqual(parts4, [{"text": "It is 25°C."}])
+
+        # (e) ANY mode with 3 prose replies -> 502 Google error payload + X-Gemini-Account
+        fail_calls = []
+
+        def fake_gen_e(prompt, *args, session=None, **kw):
+            fail_calls.append(session.account.email)
+            return "I will not call any tool."
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_gen_e):
+            s5, h5, b5 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-3.6-flash:generateContent",
+                {
+                    "contents": [{"role": "user", "parts": [{"text": "Weather?"}]}],
+                    "tools": [{"functionDeclarations": [weather_decl]}],
+                    "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+                },
+            )
+        self.assertEqual(s5, 502)
+        self.assertEqual(len(fail_calls), 3)
+        self.assertEqual(len(set(fail_calls)), 1)
+        self.assertEqual(h5.get("X-Gemini-Account"), fail_calls[0])
+        err5 = json.loads(b5)
+        self.assertEqual(err5["error"]["code"], 502)
+        self.assertEqual(err5["error"]["status"], "UNAVAILABLE")
+        self.assertTrue(
+            err5["error"]["message"].startswith(
+                "gemini did not return a valid tool call after 3 attempts: "
+            )
+        )
+
+    def test_google_no_tools_prompt_byte_identical(self):
+        rt, _sa, _sb = self._make_two_account_runtime()
+        port = self._start_server(rt)
+        seen = []
+
+        def fake_generate(prompt, *args, **kw):
+            seen.append(prompt)
+            return "Goodbye."
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_generate):
+            status, _headers, _body = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-3.6-flash:generateContent",
+                {
+                    "systemInstruction": {"parts": [{"text": "You are helpful."}]},
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "Hi"}]},
+                        {"role": "model", "parts": [{"text": "Hello!"}]},
+                        {"role": "user", "parts": [{"text": "Bye"}]},
+                    ],
+                },
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(seen, ["You are helpful.\n\nHi\n\n[Assistant]: Hello!\n\nBye"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,6 @@
 """Tool calling and multimodal message parsing."""
 import json
 import re
-import uuid
 import base64
 import binascii
 import io
@@ -128,32 +127,6 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
     return prompt, images
 
 
-def parse_tool_calls(text: str) -> tuple:
-    """Extract tool_call blocks. Returns (clean_text, tool_calls_list)."""
-    tool_calls = []
-    pattern = r'```tool_call\s*\n(.*?)\n```'
-    clean_parts = []
-    last_end = 0
-    for m in re.finditer(pattern, text, re.DOTALL):
-        clean_parts.append(text[last_end:m.start()])
-        last_end = m.end()
-        try:
-            data = json.loads(m.group(1).strip())
-            tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex[:8]}",
-                "type": "function",
-                "function": {
-                    "name": data["name"],
-                    "arguments": json.dumps(data.get("arguments", {}), ensure_ascii=False),
-                },
-            })
-        except (json.JSONDecodeError, KeyError):
-            pass
-    clean_parts.append(text[last_end:])
-    clean = "".join(clean_parts).strip()
-    return clean, tool_calls
-
-
 # ─── Google Native API helpers ─────────────────────────────────────────────────
 
 
@@ -205,43 +178,3 @@ def google_contents_to_prompt(req: dict) -> tuple:
             parts.append(text)
 
     return "\n\n".join(p for p in parts if p), images
-
-
-def parse_google_function_calls(text: str) -> tuple:
-    """Extract function_call blocks from model output.
-
-    Handles 3 formats:
-    1. ```function_call\\n{...}\\n``` (standard)
-    2. function_call\\n{...} (without backticks)
-    3. Raw JSON with "name" + "args" keys
-
-    Returns (clean_text, [{"name": ..., "args": ...}])
-    """
-    function_calls = []
-    pattern1 = r'```function_call\s*\n(.*?)\n```'
-    pattern2 = r'(?:^|\n)function_call\s*\n(\{[^`]*?\})'
-    clean = text
-    for pattern in [pattern1, pattern2]:
-        for match in re.findall(pattern, clean, re.DOTALL):
-            try:
-                data = json.loads(match.strip())
-                if "name" in data:
-                    function_calls.append({
-                        "name": data["name"],
-                        "args": data.get("args", data.get("arguments", {})),
-                    })
-            except (json.JSONDecodeError, KeyError):
-                pass
-        clean = re.sub(pattern, '', clean, flags=re.DOTALL).strip()
-    if not function_calls and clean.strip().startswith("{"):
-        try:
-            data = json.loads(clean.strip())
-            if "name" in data and ("args" in data or "arguments" in data):
-                function_calls.append({
-                    "name": data["name"],
-                    "args": data.get("args", data.get("arguments", {})),
-                })
-                clean = ""
-        except (json.JSONDecodeError, KeyError):
-            pass
-    return clean, function_calls

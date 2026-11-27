@@ -20,7 +20,7 @@ from .gemini import (
     log,
 )
 from .session import AccountSession, EmailMismatch
-from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
+from .tools import messages_to_prompt, google_contents_to_prompt
 from .tool_bridge import (
     InvalidToolCall,
     build_prompt,
@@ -1645,35 +1645,117 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": {"message": err}}, 400)
                 return
 
-        tool_config = req.get("toolConfig", {})
-        fc_mode = tool_config.get("functionCallingConfig", {}).get("mode", "AUTO")
-        has_tools = bool(req.get("tools")) and fc_mode != "NONE"
-        prompt, images = google_contents_to_prompt(req)
-        if not prompt.strip():
-            self.send_json({"error": {"message": "empty content"}}, 400)
-            return
-
+        g_tools, g_mode, g_allowed = google_tools(req)
+        has_tools = bool(g_tools) and g_mode != "none"
+        g_forced = g_allowed[0] if g_mode == "function" and len(g_allowed) == 1 else ""
         log_model = requested_model if is_dynamic else model_name
-        log(f"Google API: model={log_model} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
         extra_headers = None
+        tool_calls = None
 
-        if rt is not None:
-            if stream and not has_tools:
-                if is_dynamic:
-                    def _make_google_stream(sinfo, on_set_cookie, route):
+        if has_tools:
+            history, images = render_google_history(req)
+            if not history.strip():
+                self.send_json({"error": {"message": "empty content"}}, 400)
+                return
+            prompt = build_prompt(g_tools, g_mode, g_forced, history)
+            log(f"Google API: model={log_model} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
+            res = self._run_tool_bridge(
+                rt=rt,
+                pin=pin,
+                is_dynamic=is_dynamic,
+                requested_model=requested_model,
+                thinking=thinking,
+                model_name=model_name,
+                model_id=model_id,
+                think_mode=think_mode,
+                extra_fields=extra_fields,
+                prompt=prompt,
+                images=images,
+                tools=g_tools,
+                mode=g_mode,
+                forced=g_forced,
+                google_error=True,
+            )
+            if res is None:
+                return
+            tool_calls, text, model_name, extra_headers = res
+        else:
+            prompt, images = google_contents_to_prompt(req)
+            if not prompt.strip():
+                self.send_json({"error": {"message": "empty content"}}, 400)
+                return
+
+            log(f"Google API: model={log_model} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
+
+            if rt is not None:
+                if stream:
+                    if is_dynamic:
+                        def _make_google_stream(sinfo, on_set_cookie, route):
+                            file_refs = _upload_images(images, session=sinfo)
+                            return generate_stream(
+                                prompt,
+                                route.model.number,
+                                route.thinking,
+                                file_refs,
+                                None,
+                                session=sinfo,
+                                on_set_cookie=on_set_cookie,
+                                route=route,
+                            )
+
+                        def _emit_google_stream(first_delta, gen, resolved_model_name):
+                            full_text = ""
+
+                            def _write_delta(delta):
+                                nonlocal full_text
+                                if not delta:
+                                    return
+                                full_text += delta
+                                chunk_obj = {
+                                    "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
+                                    "modelVersion": resolved_model_name,
+                                }
+                                self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                                self.wfile.flush()
+
+                            if first_delta is not _STREAM_DONE:
+                                _write_delta(first_delta)
+                                for delta in gen:
+                                    _write_delta(delta)
+                            final_chunk = {
+                                "candidates": [{"finishReason": "STOP", "index": 0}],
+                                "usageMetadata": {
+                                    "promptTokenCount": len(prompt) // 4,
+                                    "candidatesTokenCount": len(full_text) // 4,
+                                    "totalTokenCount": (len(prompt) + len(full_text)) // 4,
+                                },
+                                "modelVersion": resolved_model_name,
+                            }
+                            self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
+                            self.wfile.flush()
+
+                        self._stream_pooled(
+                            pin,
+                            _make_google_stream,
+                            _emit_google_stream,
+                            requested_model=requested_model,
+                            thinking=thinking,
+                        )
+                        return
+
+                    def _make_google_stream(sinfo, on_set_cookie):
                         file_refs = _upload_images(images, session=sinfo)
                         return generate_stream(
                             prompt,
-                            route.model.number,
-                            route.thinking,
+                            model_id,
+                            think_mode,
                             file_refs,
-                            None,
+                            extra_fields,
                             session=sinfo,
                             on_set_cookie=on_set_cookie,
-                            route=route,
                         )
 
-                    def _emit_google_stream(first_delta, gen, resolved_model_name):
+                    def _emit_google_stream(first_delta, gen):
                         full_text = ""
 
                         def _write_delta(delta):
@@ -1683,7 +1765,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                             full_text += delta
                             chunk_obj = {
                                 "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
-                                "modelVersion": resolved_model_name,
+                                "modelVersion": model_name,
                             }
                             self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
                             self.wfile.flush()
@@ -1699,165 +1781,112 @@ class GeminiHandler(BaseHTTPRequestHandler):
                                 "candidatesTokenCount": len(full_text) // 4,
                                 "totalTokenCount": (len(prompt) + len(full_text)) // 4,
                             },
-                            "modelVersion": resolved_model_name,
+                            "modelVersion": model_name,
                         }
                         self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
                         self.wfile.flush()
 
-                    self._stream_pooled(
+                    self._stream_pooled(pin, _make_google_stream, _emit_google_stream)
+                    return
+
+                if is_dynamic:
+                    def _run_google(sinfo, on_set_cookie, route):
+                        file_refs = _upload_images(images, session=sinfo)
+                        return generate(
+                            prompt,
+                            route.model.number,
+                            route.thinking,
+                            file_refs,
+                            None,
+                            session=sinfo,
+                            on_set_cookie=on_set_cookie,
+                            route=route,
+                        )
+
+                    pooled = self._execute_pooled(
                         pin,
-                        _make_google_stream,
-                        _emit_google_stream,
+                        _run_google,
                         requested_model=requested_model,
                         thinking=thinking,
                     )
-                    return
+                    if pooled is None:
+                        return
+                    text, account_email, model_name = pooled
+                    extra_headers = {"X-Gemini-Account": account_email}
+                else:
+                    def _run_google(sinfo, on_set_cookie):
+                        file_refs = _upload_images(images, session=sinfo)
+                        return generate(
+                            prompt,
+                            model_id,
+                            think_mode,
+                            file_refs,
+                            extra_fields,
+                            session=sinfo,
+                            on_set_cookie=on_set_cookie,
+                        )
 
-                def _make_google_stream(sinfo, on_set_cookie):
-                    file_refs = _upload_images(images, session=sinfo)
-                    return generate_stream(
-                        prompt,
-                        model_id,
-                        think_mode,
-                        file_refs,
-                        extra_fields,
-                        session=sinfo,
-                        on_set_cookie=on_set_cookie,
-                    )
-
-                def _emit_google_stream(first_delta, gen):
-                    full_text = ""
-
-                    def _write_delta(delta):
-                        nonlocal full_text
-                        if not delta:
-                            return
-                        full_text += delta
-                        chunk_obj = {
-                            "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
-                            "modelVersion": model_name,
-                        }
-                        self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
-                        self.wfile.flush()
-
-                    if first_delta is not _STREAM_DONE:
-                        _write_delta(first_delta)
-                        for delta in gen:
-                            _write_delta(delta)
-                    final_chunk = {
-                        "candidates": [{"finishReason": "STOP", "index": 0}],
-                        "usageMetadata": {
-                            "promptTokenCount": len(prompt) // 4,
-                            "candidatesTokenCount": len(full_text) // 4,
-                            "totalTokenCount": (len(prompt) + len(full_text)) // 4,
-                        },
-                        "modelVersion": model_name,
-                    }
-                    self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
-                    self.wfile.flush()
-
-                self._stream_pooled(pin, _make_google_stream, _emit_google_stream)
-                return
-
-            if is_dynamic:
-                def _run_google(sinfo, on_set_cookie, route):
-                    file_refs = _upload_images(images, session=sinfo)
-                    return generate(
-                        prompt,
-                        route.model.number,
-                        route.thinking,
-                        file_refs,
-                        None,
-                        session=sinfo,
-                        on_set_cookie=on_set_cookie,
-                        route=route,
-                    )
-
-                pooled = self._execute_pooled(
-                    pin,
-                    _run_google,
-                    requested_model=requested_model,
-                    thinking=thinking,
-                )
-                if pooled is None:
-                    return
-                text, account_email, model_name = pooled
-                extra_headers = {"X-Gemini-Account": account_email}
+                    pooled = self._execute_pooled(pin, _run_google)
+                    if pooled is None:
+                        return
+                    text, account_email = pooled
+                    extra_headers = {"X-Gemini-Account": account_email}
             else:
-                def _run_google(sinfo, on_set_cookie):
-                    file_refs = _upload_images(images, session=sinfo)
-                    return generate(
-                        prompt,
-                        model_id,
-                        think_mode,
-                        file_refs,
-                        extra_fields,
-                        session=sinfo,
-                        on_set_cookie=on_set_cookie,
-                    )
-
-                pooled = self._execute_pooled(pin, _run_google)
-                if pooled is None:
-                    return
-                text, account_email = pooled
-                extra_headers = {"X-Gemini-Account": account_email}
-        else:
-            try:
-                file_refs = _upload_images(images)
-            except RuntimeError as e:
-                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-                return
-
-            if stream and not has_tools:
                 try:
-                    self._start_sse()
-                    full_text = ""
-                    for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
-                        if not delta:
-                            continue
-                        full_text += delta
-                        chunk_obj = {
-                            "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
+                    file_refs = _upload_images(images)
+                except RuntimeError as e:
+                    self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                    return
+
+                if stream:
+                    try:
+                        self._start_sse()
+                        full_text = ""
+                        for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                            if not delta:
+                                continue
+                            full_text += delta
+                            chunk_obj = {
+                                "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
+                                "modelVersion": model_name,
+                            }
+                            self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                            self.wfile.flush()
+                        final_chunk = {
+                            "candidates": [{"finishReason": "STOP", "index": 0}],
+                            "usageMetadata": {
+                                "promptTokenCount": len(prompt) // 4,
+                                "candidatesTokenCount": len(full_text) // 4,
+                                "totalTokenCount": (len(prompt) + len(full_text)) // 4,
+                            },
                             "modelVersion": model_name,
                         }
-                        self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
                         self.wfile.flush()
-                    final_chunk = {
-                        "candidates": [{"finishReason": "STOP", "index": 0}],
-                        "usageMetadata": {
-                            "promptTokenCount": len(prompt) // 4,
-                            "candidatesTokenCount": len(full_text) // 4,
-                            "totalTokenCount": (len(prompt) + len(full_text)) // 4,
-                        },
-                        "modelVersion": model_name,
-                    }
-                    self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    except Exception as e:
+                        log(f"Google stream error: {e}")
+                    return
+
+                try:
+                    text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
                 except Exception as e:
-                    log(f"Google stream error: {e}")
-                return
+                    self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                    return
 
-            try:
-                text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-            except Exception as e:
-                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-                return
-
-        if not text:
+        if not text and not tool_calls:
             log("Warning: empty response from Gemini")
 
         response_parts = []
-        if has_tools and text:
-            clean_text, function_calls = parse_google_function_calls(text)
-            if function_calls:
-                if clean_text:
-                    response_parts.append({"text": clean_text})
-                for fc in function_calls:
-                    response_parts.append({"functionCall": {"name": fc["name"], "args": fc["args"]}})
-            else:
-                response_parts.append({"text": text})
+        if tool_calls:
+            for tc in tool_calls:
+                response_parts.append({
+                    "functionCall": {
+                        "name": tc["function"]["name"],
+                        "args": json.loads(tc["function"]["arguments"]),
+                    }
+                })
         else:
             response_parts.append({"text": text or "I apologize, but I was unable to generate a response. Please try again."})
 
