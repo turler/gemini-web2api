@@ -768,6 +768,90 @@ class GeminiSessionClientTests(unittest.TestCase):
             on_set_cookie=cb,
         )
 
+    def test_generate_stream_httpx_branch_session_cookies_and_status_errors(self):
+        sess = self._make_session(u_index=4)
+
+        class FakeHeaders:
+            def __init__(self, set_cookies):
+                self._set_cookies = list(set_cookies)
+
+            def get_list(self, name):
+                return list(self._set_cookies) if name.lower() == "set-cookie" else []
+
+        class FakeHTTPStatusError(Exception):
+            def __init__(self, response):
+                super().__init__(f"HTTP {response.status_code}")
+                self.response = response
+
+        class FakeStreamResponse:
+            def __init__(self, status_code, chunks=(), set_cookies=(), url="https://gemini.google.com/u/4/app"):
+                self.status_code = status_code
+                self._chunks = list(chunks)
+                self.headers = FakeHeaders(set_cookies)
+                self.url = url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise FakeHTTPStatusError(self)
+
+            def iter_text(self):
+                for ch in self._chunks:
+                    yield ch
+
+        class FakeHttpxClient:
+            def __init__(self, response):
+                self.response = response
+                self.calls = []
+
+            def stream(self, method, url, content=None, headers=None):
+                self.calls.append((method, url, content, headers))
+                return self.response
+
+        inner1 = json.dumps(["pad" * 10, None, None, None, [[None, ["hel"]]]])
+        inner2 = json.dumps(["pad" * 10, None, None, None, [[None, ["hello"]]]])
+        line1 = json.dumps([["wrb.fr", None, inner1]]) + (" " * 200) + "\n"
+        line2 = json.dumps([["wrb.fr", None, inner2]]) + (" " * 200) + "\n"
+
+        ok_client = FakeHttpxClient(
+            FakeStreamResponse(200, chunks=[line1, line2], set_cookies=["SIDCC=NEW_STREAM; Path=/"])
+        )
+        received = []
+        with mock.patch("gemini_web2api.gemini.HAS_HTTPX", True), \
+             mock.patch("gemini_web2api.gemini._get_httpx_client", return_value=ok_client), \
+             mock.patch("gemini_web2api.gemini.load_cookie", side_effect=AssertionError("must not call load_cookie")):
+            deltas = list(generate_stream("hi", 1, 4, session=sess, on_set_cookie=received.append))
+
+        self.assertEqual(deltas, ["hel", "lo"])
+        self.assertEqual(len(ok_client.calls), 1)
+        method, url, content, hdrs = ok_client.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn("/u/4/_/BardChatUi/", url)
+        self.assertIn("bl=boq_live", url)
+        self.assertEqual(hdrs["X-Goog-AuthUser"], "4")
+        self.assertEqual(hdrs["Cookie"], sess.cookie_header)
+        self.assertEqual(parse_qs(content)["at"], ["XSRF_S"])
+        self.assertEqual(received, [["SIDCC=NEW_STREAM; Path=/"]])
+
+        client_429 = FakeHttpxClient(FakeStreamResponse(429))
+        with mock.patch("gemini_web2api.gemini.HAS_HTTPX", True), \
+             mock.patch("gemini_web2api.gemini._get_httpx_client", return_value=client_429):
+            with self.assertRaises(UpstreamRateLimited):
+                list(generate_stream("hi", 1, 4, session=sess))
+        self.assertEqual(len(client_429.calls), 1)
+
+        client_401 = FakeHttpxClient(FakeStreamResponse(401))
+        with mock.patch("gemini_web2api.gemini.HAS_HTTPX", True), \
+             mock.patch("gemini_web2api.gemini._get_httpx_client", return_value=client_401):
+            with self.assertRaises(UpstreamAuthError):
+                list(generate_stream("hi", 1, 4, session=sess))
+        self.assertEqual(len(client_401.calls), 1)
+
 
 class MultimodalSessionTests(unittest.TestCase):
     def setUp(self):

@@ -14,6 +14,7 @@ try:
     import httpx
     HAS_HTTPX = True
 except ImportError:
+    httpx = None
     HAS_HTTPX = False
 
 from .config import CONFIG
@@ -360,10 +361,14 @@ def generate_stream(
     last_cause = None
     emitted_raw_text = ""
     attempts = max(1, int(CONFIG["retry_attempts"]))
+    httpx_status_err = (httpx.HTTPStatusError,) if httpx is not None else ()
     for attempt in range(attempts):
         try:
             with client.stream("POST", url, content=body, headers=headers) as resp:
                 _check_final_url(str(resp.url))
+                status_code = getattr(resp, "status_code", 200)
+                if isinstance(status_code, int) and status_code >= 400:
+                    raise _classify_http_status(status_code)
                 resp.raise_for_status()
                 sc = _extract_set_cookies(resp.headers, httpx_mode=True)
                 if on_set_cookie and sc:
@@ -391,7 +396,7 @@ def generate_stream(
             return
         except (UpstreamAuthError, UpstreamRateLimited):
             raise
-        except httpx.HTTPStatusError as e:
+        except httpx_status_err as e:
             classified = _classify_http_status(e.response.status_code)
             if isinstance(classified, (UpstreamAuthError, UpstreamRateLimited)):
                 raise classified from e
