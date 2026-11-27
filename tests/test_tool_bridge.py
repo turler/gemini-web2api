@@ -1,5 +1,6 @@
 """Unit tests for gemini_web2api.tool_bridge (Go tool-bridge port)."""
 import base64
+import json
 import unittest
 
 from gemini_web2api import tool_bridge as tb
@@ -289,6 +290,272 @@ class PromptAndHistoryTests(unittest.TestCase):
                 'Model: [Call Tool: get_weather with Input: {"city":"Hanoi"}]',
                 'User: [Tool Result for get_weather]: {"temp":25}',
             ]),
+        )
+
+
+class ParseReplyTests(unittest.TestCase):
+    def _sample_tools(self):
+        return tb.normalize_tools([
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "Write a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "done",
+                    "description": "Finish with document",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "answer": {"type": "string"},
+                            "document": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "body": {"type": "string"},
+                                },
+                                "required": ["title", "body"],
+                            },
+                        },
+                        "required": ["answer", "document"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "run",
+                    "description": "Run shell command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}},
+                        "required": ["cmd"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "fetch_url",
+                    "description": "Fetch URL",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["url"],
+                    },
+                },
+            },
+        ])
+
+    def test_parses_lenient_replies(self):
+        tools = self._sample_tools()
+
+        with self.subTest("raw_newlines_in_json_string"):
+            reply = '```json\n{"tool_calls":[{"name":"write_file","arguments":{"path":"notes.txt","content":"line 1\nline 2"}}]}\n```'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(content, "")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["type"], "function")
+            self.assertTrue(calls[0]["id"].startswith("call_"))
+            self.assertEqual(calls[0]["function"]["name"], "write_file")
+            self.assertEqual(
+                json.loads(calls[0]["function"]["arguments"]),
+                {"path": "notes.txt", "content": "line 1\nline 2"},
+            )
+
+        with self.subTest("nested_function_with_string_arguments"):
+            reply = '{"tool_calls":[{"function":{"name":"write_file","arguments":"{\\"path\\":\\"a.txt\\",\\"content\\":\\"hi\\"}"}}]}'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(content, "")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["function"]["name"], "write_file")
+            self.assertEqual(calls[0]["function"]["arguments"], '{"path":"a.txt","content":"hi"}')
+
+        with self.subTest("args_key_alias"):
+            reply = '{"tool_calls":[{"name":"get_weather","args":{"city":"Hanoi"}}]}'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(content, "")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["function"]["name"], "get_weather")
+            self.assertEqual(calls[0]["function"]["arguments"], '{"city":"Hanoi"}')
+
+        with self.subTest("prose_with_braces_before_json"):
+            reply = 'Note {draft}: {"tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}]}'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(content, "")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["function"]["name"], "get_weather")
+            self.assertEqual(calls[0]["function"]["arguments"], '{"city":"Hanoi"}')
+
+    def test_rejects_unusable_calls(self):
+        tools = self._sample_tools()
+
+        with self.subTest("unknown_tool"):
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply('{"tool_calls":[{"name":"nonexistent","arguments":{}}]}', tools, "")
+            self.assertIn("no tool call named one of the requested tools", str(ctx.exception))
+
+        with self.subTest("wrong_tool_under_forced"):
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(
+                    '{"tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}]}',
+                    tools,
+                    "done",
+                )
+            self.assertIn("no tool call named one of the requested tools", str(ctx.exception))
+
+        with self.subTest("non_object_arguments"):
+            for bad_reply in (
+                '{"tool_calls":[{"name":"get_weather","arguments":["a"]}]}',
+                '{"tool_calls":[{"name":"get_weather","arguments":"plain"}]}',
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    tb.parse_reply(bad_reply, tools, "")
+                self.assertIn("arguments must be a JSON object", str(ctx.exception))
+
+        with self.subTest("missing_top_level_required"):
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(
+                    '{"tool_calls":[{"name":"done","arguments":{"document":{"title":"T","body":"B"}}}]}',
+                    tools,
+                    "done",
+                )
+            self.assertIn('missing required argument "answer"', str(ctx.exception))
+
+        with self.subTest("missing_nested_required"):
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(
+                    '{"tool_calls":[{"name":"done","arguments":{"answer":"ok","document":{"title":"T"}}}]}',
+                    tools,
+                    "done",
+                )
+            self.assertIn('missing required argument "document.body"', str(ctx.exception))
+
+    def test_allows_empty_arguments_without_required_parameters(self):
+        tools = [
+            {"name": "ping", "description": "Ping", "parameters": {"type": "object", "properties": {}}},
+            {"name": "opaque", "description": "Unreadable schema", "parameters": "not-a-dict"},
+        ]
+        for reply in (
+            '{"tool_calls":[{"name":"ping"}]}',
+            '{"tool_calls":[{"name":"ping","arguments":null}]}',
+            '{"tool_calls":[{"name":"ping","arguments":""}]}',
+            '{"tool_calls":[{"name":"ping","arguments":{}}]}',
+        ):
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(content, "")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["function"]["arguments"], "{}")
+
+        calls, content = tb.parse_reply('{"tool_calls":[{"name":"opaque","arguments":{"x":1}}]}', tools, "")
+        self.assertEqual(content, "")
+        self.assertEqual(calls[0]["function"]["arguments"], '{"x":1}')
+
+    def test_repairs_invalid_escape_in_arguments(self):
+        tools = self._sample_tools()
+        reply = '{"tool_calls":[{"name":"run","arguments":{"cmd":"echo \\$HOME"}}]}'
+        calls, content = tb.parse_reply(reply, tools, "")
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"])["cmd"], r"echo \$HOME")
+
+        reply_bad_u = '{"tool_calls":[{"name":"run","arguments":{"cmd":"C:\\users\\demo"}}]}'
+        calls2, _ = tb.parse_reply(reply_bad_u, tools, "")
+        self.assertEqual(json.loads(calls2[0]["function"]["arguments"])["cmd"], r"C:\users\demo")
+
+    def test_rejects_malformed_tool_call(self):
+        tools = self._sample_tools()
+        reply = (
+            '```json\n'
+            '{"tool_calls":[{"name":"write_file","arguments":{"path":"src/Timer.tsx","content":"<Clock at="{at}" label="t" />"}}]}\n'
+            '```'
+        )
+        with self.assertRaises(ValueError) as ctx:
+            tb.parse_reply(reply, tools, "")
+        self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+    def test_parses_fenced_jsx_arguments(self):
+        tools = self._sample_tools()
+        reply = (
+            '```json\n'
+            '{"tool_calls":[{"name":"write_file","arguments":{"path":"src/Timer.tsx","content":"export const Timer = ({ at }) => <Clock at={at} label=\\"t\\" />;"}}]}\n'
+            '```'
+        )
+        calls, content = tb.parse_reply(reply, tools, "")
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        args = json.loads(calls[0]["function"]["arguments"])
+        self.assertEqual(args["path"], "src/Timer.tsx")
+        self.assertEqual(args["content"], 'export const Timer = ({ at }) => <Clock at={at} label="t" />;')
+
+    def test_keeps_plain_text_reply(self):
+        tools = self._sample_tools()
+
+        calls, content = tb.parse_reply("Just a normal reply.", tools, "")
+        self.assertEqual(calls, [])
+        self.assertEqual(content, "Just a normal reply.")
+
+        calls, content = tb.parse_reply('```json\n{"content":"Hello"}\n```', tools, "")
+        self.assertEqual(calls, [])
+        self.assertEqual(content, "Hello")
+
+        calls, content = tb.parse_reply('{"content":{"status":"ok"}}', tools, "")
+        self.assertEqual(calls, [])
+        self.assertEqual(content, '{"status":"ok"}')
+
+        calls, content = tb.parse_reply('{"tool_calls":[],"content":"Done"}', tools, "")
+        self.assertEqual(calls, [])
+        self.assertEqual(content, "Done")
+
+        with self.assertRaises(ValueError) as ctx:
+            tb.parse_reply('{"tool_calls":[]}', tools, "")
+        self.assertIn("no tool call named one of the requested tools", str(ctx.exception))
+
+    def test_strips_auto_linked_urls_in_arguments(self):
+        tools = self._sample_tools()
+        reply = (
+            '```json\n'
+            '{"tool_calls":[{"name":"fetch_url","arguments":{'
+            '"url":"[https://example.com/docs/api?v=2](https://example.com/docs/api?v=2)",'
+            '"note":"See [https:\\/\\/example.com\\/a](https:\\/\\/example.com\\/a), [docs](https://example.com), and [https://a.example](https://b.example)"'
+            '}}]}\n'
+            '```'
+        )
+        calls, content = tb.parse_reply(reply, tools, "")
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        args = json.loads(calls[0]["function"]["arguments"])
+        self.assertEqual(args["url"], "https://example.com/docs/api?v=2")
+        self.assertEqual(
+            args["note"],
+            "See https://example.com/a, [docs](https://example.com), and [https://a.example](https://b.example)",
         )
 
 
