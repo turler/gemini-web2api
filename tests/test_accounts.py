@@ -413,6 +413,64 @@ class AccountPoolTests(unittest.TestCase):
         snap = {row["email"]: row for row in pool.snapshot()}
         self.assertEqual(snap["b@gmail.com"]["status"], "ok")
 
+    def test_waiter_wakes_when_cooldown_expires_before_acquire_timeout(self):
+        clock = FakeClock(1000.0)
+        acct_c = Account("c@gmail.com", 6)
+        pool = AccountPool(
+            [self.acct_a, self.acct_b, acct_c],
+            max_concurrency=1,
+            cooldown_sec=0.08,
+            acquire_timeout_sec=3.0,
+            clock=clock,
+        )
+
+        # Put B on short cooldown and C on long cooldown while A is held busy.
+        pool.mark_cooldown("b@gmail.com", "429 short", seconds=0.08)
+        pool.mark_cooldown("c@gmail.com", "429 long", seconds=10.0)
+
+        waiter_started = threading.Event()
+        leased_emails: list[str] = []
+        elapsed_box: list[float] = []
+        errors: list[BaseException] = []
+
+        def waiter() -> None:
+            try:
+                waiter_started.set()
+                t0 = time.monotonic()
+                with pool.lease() as lease:
+                    elapsed_box.append(time.monotonic() - t0)
+                    leased_emails.append(lease.account.email)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def advancer() -> None:
+            waiter_started.wait(timeout=5.0)
+            time.sleep(0.02)
+            clock.advance(0.1)
+
+        with pool.lease(pin="a@gmail.com"):
+            t_wait = threading.Thread(target=waiter, daemon=True)
+            t_adv = threading.Thread(target=advancer, daemon=True)
+            t_wait.start()
+            t_adv.start()
+            t_wait.join(timeout=5.0)
+            t_adv.join(timeout=5.0)
+            self.assertFalse(t_wait.is_alive())
+            self.assertFalse(t_adv.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertEqual(leased_emails, ["b@gmail.com"])
+        self.assertEqual(len(elapsed_box), 1)
+        self.assertLess(elapsed_box[0], 0.5)
+
+        # Fail-fast rule unchanged: when zero accounts are ok, raise immediately.
+        pool.mark_cooldown("a@gmail.com", "429", seconds=5.0)
+        pool.mark_cooldown("b@gmail.com", "429", seconds=5.0)
+        t0 = time.monotonic()
+        with self.assertRaises(NoAccountAvailable):
+            pool.lease()
+        self.assertLess(time.monotonic() - t0, 0.1)
+
     def test_fail_auth_invalid_requires_mark_ok(self):
         clock = FakeClock(100.0)
         pool = AccountPool([self.acct_a, self.acct_b], clock=clock)
