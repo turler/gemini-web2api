@@ -17,13 +17,6 @@ started anywhere (no venv outside the clone, no systemd, no service); the sandbo
 Brave CDP, gemini.google.com and the upload endpoint exist only as test fakes. The real probe
 (`research/probe_cdp_cookies.py`) is reference material: never run it.
 
-## Run rule from the owner: Claude only (no agy)
-For THIS run do not call any `spawn_agy_*` tool (workers, reviewers, stream lead, plan author), even
-where your prompt says "agy first". Use only the Claude tools: `spawn_plan_author`,
-`spawn_stream_lead`, `spawn_worker_easy` / `spawn_worker_medium` / `spawn_worker_hard`,
-`spawn_phase_reviewer`, `spawn_final_reviewer`, `spawn_backup`. Pass this rule on in every brief you
-give a stream lead. Record `RUN RULE: claude-only` in the ledger at start.
-
 Read first: `research/2026-11-27-brave-cdp-cookie-probe.md` (measured facts, and the list of what is
 NOT established). Reference design for the pool (do not copy code, it is another repo): the sibling
 services `flow2api` / `muse2api` use `with pool.lease(...)` plus per-account health states.
