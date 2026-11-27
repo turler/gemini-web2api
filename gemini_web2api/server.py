@@ -8,7 +8,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
 from .accounts import AccountPool, NoAccountAvailable
-from .config import CONFIG, validate_multi_account_config
+from .config import CONFIG, resolve_dynamic_default_model, validate_multi_account_config
 from .cookiesrc import AuthError, CdpCookieSource, FileCookieSource
 from .models import MODELS, resolve_model
 from .gemini import (
@@ -22,6 +22,25 @@ from .session import AccountSession, EmailMismatch
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
+
+try:
+    from .catalog import (
+        AccountCatalogs,
+        CatalogModel,
+        ModelSelectionError,
+        Route,
+        parse_thinking,
+        resolve as resolve_catalog_model,
+    )
+except ImportError:  # pragma: no cover - removed in Phase 3 after s1 merges
+    from ._catalog_stub import (
+        AccountCatalogs,
+        CatalogModel,
+        ModelSelectionError,
+        Route,
+        parse_thinking,
+        resolve as resolve_catalog_model,
+    )
 
 _STREAM_DONE = object()
 
@@ -37,17 +56,26 @@ class MultiAccountRuntime:
         max_failover: int = 1,
         refresh_sec: float = 300.0,
         cookie_source_label: str = "cdp",
+        catalogs: AccountCatalogs | None = None,
+        model_catalog: str | None = None,
+        default_model: str | None = None,
     ) -> None:
         self.pool = pool
         self.sessions = dict(sessions)
         self.max_failover = max(0, int(max_failover))
         self.refresh_sec = float(refresh_sec)
         self.cookie_source_label = cookie_source_label
+        self.catalogs = catalogs
+        self.model_catalog = model_catalog or ("dynamic" if catalogs is not None else "static")
+        self.is_dynamic = self.model_catalog == "dynamic" and self.catalogs is not None
+        self.default_model = default_model or (
+            "gemini-auto" if self.is_dynamic else CONFIG["default_model"]
+        )
         self._stop_event = threading.Event()
         self._refresh_thread: threading.Thread | None = None
 
     @classmethod
-    def from_config(cls, cfg: dict, *, accounts=None) -> "MultiAccountRuntime":
+    def from_config(cls, cfg: dict, *, accounts=None, http_post=None) -> "MultiAccountRuntime":
         if accounts is None:
             accounts = validate_multi_account_config(cfg)
         if not accounts:
@@ -74,16 +102,31 @@ class MultiAccountRuntime:
             acct.email: AccountSession(acct, cookie_source, max_age_sec=refresh_sec)
             for acct in accounts
         }
+        model_catalog = cfg.get("model_catalog", "dynamic")
+        if model_catalog == "dynamic":
+            catalogs = AccountCatalogs(
+                http_post=http_post,
+                ttl_sec=float(cfg.get("model_catalog_ttl_sec", 900)),
+            )
+            default_model = resolve_dynamic_default_model(cfg)
+        else:
+            catalogs = None
+            default_model = cfg.get("default_model", CONFIG["default_model"])
         return cls(
             pool,
             sessions,
             max_failover=int(cfg.get("max_failover", 1)),
             refresh_sec=refresh_sec,
             cookie_source_label=label,
+            catalogs=catalogs,
+            model_catalog=model_catalog,
+            default_model=default_model,
         )
 
     def _refresh_loop(self) -> None:
         interval = max(0.1, self.refresh_sec)
+        if self.is_dynamic and not self._stop_event.is_set():
+            self.refresh_once()
         while not self._stop_event.wait(interval):
             self.refresh_once()
 
@@ -103,15 +146,35 @@ class MultiAccountRuntime:
         for email, sess in self.sessions.items():
             current_status = status_by_email.get(email)
             try:
-                sess.info(force=True)
+                sinfo = sess.info(force=True)
             except EmailMismatch as e:
                 self.pool.mark_invalid(email, str(e))
                 log(f"Account refresh mismatch for {email}: {e}")
             except Exception as e:
                 log(f"Account refresh warning for {email}: {type(e).__name__}")
             else:
-                if current_status == "invalid":
+                session_rejected = False
+                if self.is_dynamic:
+                    try:
+                        self.catalogs.refresh(email, sinfo)
+                    except Exception as e:
+                        safe_err = f"{type(e).__name__}: {e}"
+                        log(f"Catalog refresh failed for {email}: {safe_err}")
+                        if getattr(e, "session_rejected", False):
+                            session_rejected = True
+                            self.pool.mark_invalid(email, safe_err)
+                if not session_rejected and current_status == "invalid":
                     self.pool.mark_ok(email)
+
+        if self.is_dynamic:
+            union = self.catalogs.union()
+            if union:
+                try:
+                    resolve_catalog_model(self.default_model, union)
+                except ModelSelectionError as e:
+                    log(
+                        f"Configured default_model {self.default_model!r} is not in discovered catalog: {e}"
+                    )
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -487,21 +550,64 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 if rt is None:
                     self.send_json({"error": "not found"}, 404)
                 else:
-                    self.send_json({"object": "list", "data": rt.pool.snapshot()}, 200)
-            elif self.path == "/v1/models":
-                self.send_json({"object": "list", "data": [
-                    {"id": n, "object": "model", "created": 1700000000,
-                     "owned_by": "google", "description": c["desc"]}
-                    for n, c in MODELS.items()
-                ]})
-            elif self.path.startswith("/v1beta/models"):
-                self.send_json({"models": [
-                    {"name": f"models/{n}", "displayName": n, "description": c["desc"],
-                     "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
-                    for n, c in MODELS.items()
-                ]})
-            elif self.path == "/":
-                self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
+                    rows = rt.pool.snapshot()
+                    if rt.is_dynamic:
+                        cat_snap = rt.catalogs.snapshot()
+                        enriched = []
+                        for row in rows:
+                            cat_info = cat_snap.get(row["email"], {})
+                            item = dict(row)
+                            item["models"] = cat_info.get("count", 0)
+                            item["catalog_age_sec"] = cat_info.get("age")
+                            item["catalog_error"] = cat_info.get("last_error")
+                            enriched.append(item)
+                        rows = enriched
+                    self.send_json({"object": "list", "data": rows}, 200)
+            elif path_no_query == "/v1/models":
+                if rt is not None and rt.is_dynamic:
+                    self.send_json({"object": "list", "data": [
+                        {
+                            "id": m.name,
+                            "object": "model",
+                            "created": 1700000000,
+                            "owned_by": "google",
+                            "display_name": m.display,
+                            "description": m.category,
+                        }
+                        for m in rt.catalogs.union()
+                    ]})
+                else:
+                    self.send_json({"object": "list", "data": [
+                        {"id": n, "object": "model", "created": 1700000000,
+                         "owned_by": "google", "description": c["desc"]}
+                        for n, c in MODELS.items()
+                    ]})
+            elif path_no_query.startswith("/v1beta/models"):
+                if rt is not None and rt.is_dynamic:
+                    self.send_json({"models": [
+                        {
+                            "name": f"models/{m.name}",
+                            "displayName": m.display,
+                            "description": m.category,
+                            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                        }
+                        for m in rt.catalogs.union()
+                    ]})
+                else:
+                    self.send_json({"models": [
+                        {"name": f"models/{n}", "displayName": n, "description": c["desc"],
+                         "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
+                        for n, c in MODELS.items()
+                    ]})
+            elif path_no_query == "/":
+                if rt is not None and rt.is_dynamic:
+                    self.send_json({
+                        "status": "ok",
+                        "version": __version__,
+                        "models": [m.name for m in rt.catalogs.union()],
+                    })
+                else:
+                    self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
             else:
                 self.send_json({"error": "not found"}, 404)
         except (BrokenPipeError, ConnectionResetError):
