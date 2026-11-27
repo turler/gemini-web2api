@@ -8,10 +8,12 @@ import unittest
 from unittest import mock
 
 from gemini_web2api.accounts import Account, AccountPool
+from gemini_web2api.catalog import AccountCatalogs, Route, parse_catalog
 from gemini_web2api.config import CONFIG
 from gemini_web2api.gemini import UpstreamRateLimited
 from gemini_web2api.server import GeminiHandler, MultiAccountRuntime, ThreadedServer
 from gemini_web2api.session import SessionInfo
+from gemini_web2api.tool_bridge import build_prompt, normalize_tools
 from gemini_web2api.tools import (
     _compress_b64_if_needed,
     _decode_data_url,
@@ -301,13 +303,18 @@ class ChatToolBridgeServerTests(_ServerTestBase):
         self.assertEqual(len(set(accounts)), 1)
         self.assertEqual(headers.get("X-Gemini-Account"), accounts[0])
         self.assertIn("Your previous reply could not be used", calls[1][1])
+        self.assertIn('expected a tool call for "done"', calls[1][1])
         self.assertIn("Your previous reply could not be used", calls[2][1])
         self.assertIn('missing required argument "answer"', calls[2][1])
 
     def test_chat_forced_and_required_prose_only_returns_502_after_3_attempts(self):
-        for label, tool_choice in [
-            ("required", "required"),
-            ("forced", {"type": "function", "function": {"name": "done"}}),
+        for label, tool_choice, expected_reason in [
+            ("required", "required", "expected at least one tool call, got plain text"),
+            (
+                "forced",
+                {"type": "function", "function": {"name": "done"}},
+                'expected a tool call for "done", got plain text',
+            ),
         ]:
             with self.subTest(label=label):
                 rt, _sa, _sb = self._make_two_account_runtime()
@@ -338,10 +345,9 @@ class ChatToolBridgeServerTests(_ServerTestBase):
                 self.assertEqual(headers.get("X-Gemini-Account"), accounts[0])
                 err_body = json.loads(body)
                 self.assertEqual(err_body["error"]["type"], "api_error")
-                self.assertTrue(
-                    err_body["error"]["message"].startswith(
-                        "gemini did not return a valid tool call after 3 attempts: "
-                    )
+                self.assertEqual(
+                    err_body["error"]["message"],
+                    f"gemini did not return a valid tool call after 3 attempts: {expected_reason}",
                 )
                 self.assertNotIn("choices", err_body)
                 self.assertNotIn("tool_calls", err_body)
@@ -384,35 +390,54 @@ class ChatToolBridgeServerTests(_ServerTestBase):
 
         self.assertEqual(s1, 200)
         self.assertEqual(len(jsx_prompts), 2)
-        self.assertIn("not valid JSON", jsx_prompts[1])
+        self.assertIn("the tool call is not valid JSON", jsx_prompts[1])
+        self.assertIn("```json code fence", jsx_prompts[1])
         choice1 = json.loads(b1)["choices"][0]
         self.assertEqual(choice1["finish_reason"], "tool_calls")
         args1 = json.loads(choice1["message"]["tool_calls"][0]["function"]["arguments"])
         self.assertEqual(args1["content"], expected_jsx)
 
-        autolink_reply = (
-            '```json\n'
-            '{"tool_calls":[{"name":"fetch_url","arguments":'
-            '{"url":"[https://example.com/docs/api?v=2](https://example.com/docs/api?v=2)"}}]}\n'
-            '```'
-        )
-        with mock.patch("gemini_web2api.server.generate", return_value=autolink_reply):
-            s2, _h2, b2 = self._request(
-                port,
-                "POST",
-                "/v1/chat/completions",
-                {
-                    "model": "gemini-3.6-flash",
-                    "messages": [{"role": "user", "content": "Fetch docs"}],
-                    "tools": [FETCH_TOOL],
-                    "tool_choice": "auto",
-                },
-            )
+        for label, raw_url, expected_url in [
+            (
+                "plain_autolink",
+                "[https://example.com/docs/api?v=2](https://example.com/docs/api?v=2)",
+                "https://example.com/docs/api?v=2",
+            ),
+            (
+                "escaped_slash_autolink",
+                r"[https:\/\/example.com\/docs\/api?v=2](https:\/\/example.com\/docs\/api?v=2)",
+                "https://example.com/docs/api?v=2",
+            ),
+            (
+                "mismatched_label_preserved",
+                "[docs](https://example.com/docs)",
+                "[docs](https://example.com/docs)",
+            ),
+        ]:
+            with self.subTest(label=label):
+                autolink_reply = (
+                    '```json\n'
+                    '{"tool_calls":[{"name":"fetch_url","arguments":'
+                    f'{{"url":"{raw_url}"}}}}]}}\n'
+                    '```'
+                )
+                with mock.patch("gemini_web2api.server.generate", return_value=autolink_reply):
+                    s2, _h2, b2 = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {
+                            "model": "gemini-3.6-flash",
+                            "messages": [{"role": "user", "content": "Fetch docs"}],
+                            "tools": [FETCH_TOOL],
+                            "tool_choice": "auto",
+                        },
+                    )
 
-        self.assertEqual(s2, 200)
-        choice2 = json.loads(b2)["choices"][0]
-        args2 = json.loads(choice2["message"]["tool_calls"][0]["function"]["arguments"])
-        self.assertEqual(args2["url"], "https://example.com/docs/api?v=2")
+                self.assertEqual(s2, 200)
+                choice2 = json.loads(b2)["choices"][0]
+                args2 = json.loads(choice2["message"]["tool_calls"][0]["function"]["arguments"])
+                self.assertEqual(args2["url"], expected_url)
 
     def test_chat_auto_plain_text_reply_single_attempt(self):
         rt, _sa, _sb = self._make_two_account_runtime()
@@ -595,6 +620,100 @@ class ChatToolBridgeServerTests(_ServerTestBase):
         self.assertEqual(s2, 200)
         self.assertEqual(seen_prompts, [expected_prompt, expected_prompt])
 
+    def test_dynamic_catalog_bridge_retry_reuses_same_account_and_route(self):
+        fixture_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "fixtures", "otAQ7b_answer.txt"
+        )
+        with open(fixture_path, "r", encoding="utf-8") as f:
+            fixture_text = f.read()
+        parsed_models, _skipped = parse_catalog(fixture_text)
+        self.assertTrue(any(m.model_id == "56fdd199312815e2" for m in parsed_models))
+
+        clock = _FakeClock()
+        acct_a = Account("acct-a@example.com", 0)
+        acct_b = Account("acct-b@example.com", 1)
+        pool = AccountPool(
+            [acct_a, acct_b],
+            max_concurrency=2,
+            cooldown_sec=60.0,
+            acquire_timeout_sec=5.0,
+            clock=clock,
+        )
+        sess_a = _FakeSession(acct_a, "A")
+        sess_b = _FakeSession(acct_b, "B")
+        catalogs = AccountCatalogs(
+            http_post=lambda url, headers, body: (200, fixture_text),
+            clock=clock,
+            ttl_sec=900.0,
+        )
+        rt = MultiAccountRuntime(
+            pool,
+            {"acct-a@example.com": sess_a, "acct-b@example.com": sess_b},
+            max_failover=1,
+            refresh_sec=300.0,
+            cookie_source_label="cdp (http://127.0.0.1:19222)",
+            catalogs=catalogs,
+            model_catalog="dynamic",
+        )
+        rt.refresh_once()
+        port = self._start_server(rt)
+
+        replies = iter([
+            "Sure.",
+            '{"tool_calls":[{"name":"done","arguments":{"answer":"ok","document":{"title":"T","body":"B"}}}]}',
+        ])
+        calls: list[tuple[str, Route, str]] = []
+
+        def fake_generate(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, route=None):
+            calls.append((session.account.email, route, prompt))
+            return next(replies)
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_generate):
+            status, headers, body = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "gemini-4-hydrogen",
+                    "reasoning_effort": "high",
+                    "messages": [{"role": "user", "content": "Finish now."}],
+                    "tools": [DONE_TOOL],
+                    "tool_choice": {"type": "function", "function": {"name": "done"}},
+                },
+            )
+
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["model"], "gemini-everyday-help")
+        choice = data["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(len(choice["message"]["tool_calls"]), 1)
+        tc = choice["message"]["tool_calls"][0]
+        self.assertEqual(tc["function"]["name"], "done")
+        self.assertEqual(
+            tc["function"]["arguments"],
+            '{"answer":"ok","document":{"title":"T","body":"B"}}',
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], calls[1][0])
+        self.assertEqual(headers.get("X-Gemini-Account"), calls[0][0])
+        self.assertIsInstance(calls[0][1], Route)
+        self.assertEqual(calls[0][1], calls[1][1])
+        self.assertEqual(calls[0][1].model.model_id, "56fdd199312815e2")
+        self.assertEqual(calls[0][1].thinking, 2)
+
+        expected_prompt = build_prompt(
+            normalize_tools([DONE_TOOL]),
+            "function",
+            "done",
+            "User: Finish now.",
+        )
+        self.assertEqual(calls[0][2], expected_prompt)
+        self.assertTrue(calls[1][2].startswith(expected_prompt))
+        self.assertIn("Your previous reply could not be used", calls[1][2])
+        self.assertIn('expected a tool call for "done", got plain text', calls[1][2])
+
 
 class ResponsesToolBridgeServerTests(_ServerTestBase):
     """AC-7, AC-10 for /v1/responses."""
@@ -702,10 +821,9 @@ class ResponsesToolBridgeServerTests(_ServerTestBase):
         self.assertEqual(h3.get("X-Gemini-Account"), fail_calls[0])
         err3 = json.loads(b3)
         self.assertEqual(err3["error"]["type"], "api_error")
-        self.assertTrue(
-            err3["error"]["message"].startswith(
-                "gemini did not return a valid tool call after 3 attempts: "
-            )
+        self.assertEqual(
+            err3["error"]["message"],
+            "gemini did not return a valid tool call after 3 attempts: expected at least one tool call, got plain text",
         )
 
     def test_responses_no_tools_prompt_byte_identical(self):
@@ -886,10 +1004,9 @@ class GoogleToolBridgeServerTests(_ServerTestBase):
         err5 = json.loads(b5)
         self.assertEqual(err5["error"]["code"], 502)
         self.assertEqual(err5["error"]["status"], "UNAVAILABLE")
-        self.assertTrue(
-            err5["error"]["message"].startswith(
-                "gemini did not return a valid tool call after 3 attempts: "
-            )
+        self.assertEqual(
+            err5["error"]["message"],
+            "gemini did not return a valid tool call after 3 attempts: expected at least one tool call, got plain text",
         )
 
     def test_google_no_tools_prompt_byte_identical(self):
