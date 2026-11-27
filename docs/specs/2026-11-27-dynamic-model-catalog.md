@@ -1,6 +1,6 @@
 # Master spec: dynamic model catalog like the Go reference (gemini-web2api)
 
-Status: draft for the owner's review (2026-11-27). Read
+Status: approved by the owner 2026-11-27 (old model names removed → 400, no alias map). Read
 `docs/research/2026-11-27-dynamic-model-catalog.md` FIRST: every RPC index, header layout and
 number below comes from it (measured live on 3 accounts) and from the Go reference
 `ntthanh2603/gemini-web-to-api` commit `0b172b2`, `internal/modules/providers/gemini_models.go`
@@ -10,7 +10,8 @@ not re-derive the protocol.
 Goal: in multi-account mode the gateway lists and routes the models each account's Gemini Web
 picker really offers (today: Auto, 4 Hydrogen, Neon, Carbon), discovered with RPC `otAQ7b`,
 instead of the stale hard-coded table in `models.py`. Unknown names are rejected (400) instead
-of silently falling back. Old names keep working through a configurable alias map. No new
+of silently falling back. The old hard-coded names are removed: a request using one gets 400
+(owner decision 2026-11-27). No new
 dependency (stdlib + the existing optional `httpx`).
 
 Gate for every stream and for main:
@@ -143,20 +144,20 @@ def generate_stream(..., route: Route | None = None)
 
 - `config.py` new keys (with `DEFAULT_CONFIG` entries, validated at start): `model_catalog`
   `"dynamic"` (default in multi-account mode) | `"static"` (today's table, escape hatch);
-  `model_catalog_ttl_sec` 900; `model_aliases` dict public-name → catalog name, default:
-  `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-flash-lite` →
-  `gemini-4-hydrogen`; `gemini-3.5-flash-thinking`, `gemini-3.5-flash-thinking-lite` →
-  `gemini-neon`; `gemini-3.1-pro`, `gemini-3.1-pro-enhanced` → `gemini-carbon`; `gemini-auto`
-  stays itself. `default_model` default becomes `gemini-auto` in dynamic mode (static mode
-  keeps `gemini-3.6-flash`). An alias whose target is not in the catalog is simply unresolvable
-  (400 at request time, logged once at refresh) — not a start-up error.
+  `model_catalog_ttl_sec` 900. NO alias map: the old names (`gemini-3.7-flash`,
+  `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-thinking`,
+  `gemini-3.5-flash-thinking-lite`, `gemini-3.1-pro`, `gemini-3.1-pro-enhanced`,
+  `gemini-flash-lite`) are not accepted in dynamic mode and get the normal 400 "unsupported
+  model" error listing the available names (`gemini-auto` keeps working because the catalog
+  itself lists it). `default_model` (used only when the request has no `model`) becomes
+  `gemini-auto` in dynamic mode (static mode keeps `gemini-3.6-flash`); a configured
+  `default_model` that is not in the union → 400 at request time, logged at refresh.
 - `MultiAccountRuntime`: owns an `AccountCatalogs`; at start and in `refresh_once` it refreshes
   each account's catalog after `sess.info(force=True)`; a catalog failure is logged
   (`type(e).__name__` + safe message) and keeps the last good list; it does NOT mark the
   account invalid (chat may still work) unless the RPC says the session is rejected.
 - Request path (chat, responses, `/v1beta/...:generateContent`/stream): the name (after
-  `model_aliases`, after stripping a legacy `@think=N` suffix, which is ignored in dynamic mode
-  with one log line) is validated against `union()` BEFORE leasing → unknown/ambiguous → 400
+  stripping a legacy `@think=N` suffix, which is ignored in dynamic mode with one log line) is validated against `union()` BEFORE leasing → unknown/ambiguous → 400
   OpenAI error body listing available names; empty union → 503. After leasing, resolve against
   THAT account's list; if missing there, release the lease without penalty and fail over to
   another account (excluded set), pinned → 400 "model not available on pinned account".
@@ -164,14 +165,14 @@ def generate_stream(..., route: Route | None = None)
   (Google path: ≤0 → low, ≤8192 → medium, else high) map to `parse_thinking`; invalid → 400.
   The response `model` field is the canonical name.
 - `GET /v1/models` (dynamic): `union()` entries `{id, object:"model", created, owned_by:
-  "google", display_name, description: category}` plus one entry per `model_aliases` key whose
-  target exists (`"alias_of": target`). `/v1beta/models` the same in Google shape. `/` lists
+  "google", display_name, description: category}` only (no old names, no alias entries).
+  `/v1beta/models` the same in Google shape. `/` lists
   names. `GET /v1/accounts` rows gain `models: <count>`, `catalog_age_sec`,
   `catalog_error` (no ids needed, never secrets).
 - Static mode and single-account mode: behaviour identical to `main` (existing tests prove it).
-- `README.md`: "Models" section rewritten (dynamic catalog, how names are formed, aliases,
-  reasoning_effort, static escape hatch, `@think` deprecated in dynamic mode);
-  `deploy/config.multi.example.json`: the three new keys.
+- `README.md`: "Models" section rewritten (dynamic catalog, how names are formed and which
+  catalog aliases resolve, old names removed → 400, reasoning_effort, static escape hatch,
+  `@think` deprecated in dynamic mode); `deploy/config.multi.example.json`: the two new keys.
 
 ## Acceptance
 
@@ -181,18 +182,17 @@ def generate_stream(..., route: Route | None = None)
 | AC-2 | Every Go test intent listed in S1 has a Python test that passes; status 1040 and record[5] code raise with a message free of session values. |
 | AC-3 | `resolve("gemini-neon")`, `resolve("e6fa609c3fa255c0")`, `resolve("gemini-deeper-analysis")` → the Neon entry; `resolve("gemini-3.1-pro", fixture)` raises (no invented legacy alias in `catalog.py`); empty list → `unavailable=True`. |
 | AC-4 | With `route`, the captured request (fake transport) has header 525001261 = `[1,null,null,null,"e6fa…",null,null,0,[4,5,6,8],null,null,2,null,null,3,1,"<GEN>"]` for Neon/low, `525005358[0]` == inner[59], inner[79]=3, inner[80]=1; field-13 layout has 18 items; two retry attempts carry different request uuids. Without `route` the payload and headers equal a golden captured from `main`. |
-| AC-5 | Server (fake sessions + fake catalog transport): `/v1/models` lists the 4 canonical names + aliases whose target exists; `model: "gemini-9-ultra"` → 400 listing names, 0 upstream generate calls; `model: "gemini-3.6-flash"` routes to Hydrogen (header id `56fdd199312815e2`); `reasoning_effort: "high"` → thinking 2; `"xhigh"` → 2; `"bogus"` → 400. |
+| AC-5 | Server (fake sessions + fake catalog transport): `/v1/models` lists exactly the 4 canonical names; `model: "gemini-9-ultra"` → 400 listing names, 0 upstream generate calls; each of the 8 old names (`gemini-3.6-flash`, `gemini-3.1-pro`, …) → 400, 0 upstream calls, on chat, responses and `/v1beta/models/<name>:generateContent`; `model: "gemini-4-hydrogen"` routes to Hydrogen (header id `56fdd199312815e2`); no `model` → `gemini-auto`; `reasoning_effort: "high"` → thinking 2; `"xhigh"` → 2; `"bogus"` → 400. |
 | AC-6 | Account A's catalog lacks Carbon, B has it: an unpinned Carbon request lands on B without penalising A; pinned to A → 400. |
 | AC-7 | Catalog refresh failure keeps the last good list, logs without secrets, leaves the account `ok`; empty union → 503 on chat. |
 | AC-8 | `model_catalog: "static"` and single-account mode keep today's behaviour (existing tests unchanged and green). |
 | AC-9 | README "Models" + example config updated; `git grep -nE "[A-Za-z0-9._%+-]+@gmail\.com"` finds nothing new; no cookie/`SNlM0e`/token value in any committed file. |
 | AC-10 | Gate passes on main after merge (3 runs); S1 and S2 ran in parallel in separate worktrees. |
 
-## Decisions for the human
+## Decisions already made (do not ask)
 
-- [HUMAN] Default old-name aliases (3.x flash → `gemini-4-hydrogen`, thinking → `gemini-neon`,
-  pro → `gemini-carbon`) vs. no aliases (old names → 400 like Go). Recommended: aliases, so
-  existing clients keep working.
+- Old hard-coded names are removed in dynamic mode: 400, no alias map (owner, 2026-11-27).
+- Default model in dynamic mode: `gemini-auto`.
 
 ## Not in
 
