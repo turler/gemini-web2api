@@ -645,6 +645,168 @@ class MultiAccountServerTests(unittest.TestCase):
         self.assertEqual(s2, 503)
         self.assertEqual(json.loads(b2)["error"]["code"], "no_account_available")
 
+    def test_error_responses_account_header_rules(self):
+        # 1. 400 invalid pin -> no X-Gemini-Account header
+        rt, _clock, _sess_a, _sess_b = self._make_two_account_runtime(max_failover=1)
+        port = self._start_server(rt)
+        s_400, h_400, _ = self._request(
+            port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3.6-flash",
+                "account": "missing@gmail.com",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        self.assertEqual(s_400, 400)
+        self.assertIsNone(h_400.get("X-Gemini-Account"))
+
+        # 2. 503 before any lease (pinned already in cooldown / all unavailable) -> no header
+        rt.pool.mark_cooldown("a@gmail.com", "429")
+        s_503_pin_pre, h_503_pin_pre, _ = self._request(
+            port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3.6-flash",
+                "account": "a@gmail.com",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        self.assertEqual(s_503_pin_pre, 503)
+        self.assertIsNone(h_503_pin_pre.get("X-Gemini-Account"))
+
+        rt.pool.mark_invalid("b@gmail.com", "401")
+        s_503_all_pre, h_503_all_pre, _ = self._request(
+            port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "gemini-3.6-flash", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(s_503_all_pre, 503)
+        self.assertIsNone(h_503_all_pre.get("X-Gemini-Account"))
+
+        # 3. 503 after pinned account tried and failed (non-stream and stream) -> header set
+        rt.pool.mark_ok("a@gmail.com")
+        rt.pool.mark_ok("b@gmail.com")
+        with mock.patch("gemini_web2api.server.generate", side_effect=UpstreamRateLimited("HTTP 429")):
+            s_503_pin, h_503_pin, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "gemini-3.6-flash",
+                    "account": "a@gmail.com",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        self.assertEqual(s_503_pin, 503)
+        self.assertEqual(h_503_pin.get("X-Gemini-Account"), "a@gmail.com")
+
+        rt.pool.mark_ok("a@gmail.com")
+
+        def fake_stream_429(*_args, **_kwargs):
+            def _gen():
+                raise UpstreamRateLimited("HTTP 429")
+                yield ""  # pragma: no cover
+            return _gen()
+
+        with mock.patch("gemini_web2api.server.generate_stream", side_effect=fake_stream_429):
+            s_503_pin_s, h_503_pin_s, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "gemini-3.6-flash",
+                    "account": "a@gmail.com",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        self.assertEqual(s_503_pin_s, 503)
+        self.assertEqual(h_503_pin_s.get("X-Gemini-Account"), "a@gmail.com")
+
+        # 4. 502 upstream error after lease (non-stream and stream) -> header set
+        rt.pool.mark_ok("a@gmail.com")
+        with mock.patch("gemini_web2api.server.generate", side_effect=RuntimeError("boom")):
+            s_502_up, h_502_up, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "gemini-3.6-flash",
+                    "account": "a@gmail.com",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        self.assertEqual(s_502_up, 502)
+        self.assertEqual(h_502_up.get("X-Gemini-Account"), "a@gmail.com")
+
+        def fake_stream_boom(*_args, **_kwargs):
+            def _gen():
+                raise RuntimeError("boom")
+                yield ""  # pragma: no cover
+            return _gen()
+
+        with mock.patch("gemini_web2api.server.generate_stream", side_effect=fake_stream_boom):
+            s_502_up_s, h_502_up_s, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "gemini-3.6-flash",
+                    "account": "a@gmail.com",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        self.assertEqual(s_502_up_s, 502)
+        self.assertEqual(h_502_up_s.get("X-Gemini-Account"), "a@gmail.com")
+
+        # 5. 502 failover budget exhausted (A fails, B fails) -> header names last tried (B)
+        rt2, _clock2, _sa2, _sb2 = self._make_two_account_runtime(max_failover=1)
+        port2 = self._start_server(rt2)
+        with mock.patch("gemini_web2api.server.generate", side_effect=UpstreamRateLimited("HTTP 429")):
+            s_502_exh, h_502_exh, _ = self._request(
+                port2,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-3.6-flash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+        self.assertEqual(s_502_exh, 502)
+        self.assertEqual(h_502_exh.get("X-Gemini-Account"), "b@gmail.com")
+
+        rt2.pool.mark_ok("a@gmail.com")
+        rt2.pool.mark_ok("b@gmail.com")
+        with mock.patch("gemini_web2api.server.generate_stream", side_effect=fake_stream_429):
+            s_502_exh_s, h_502_exh_s, _ = self._request(
+                port2,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "gemini-3.6-flash",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+        self.assertEqual(s_502_exh_s, 502)
+        self.assertIn(h_502_exh_s.get("X-Gemini-Account"), {"a@gmail.com", "b@gmail.com"})
+
+        # 6. 503 after failover finds no remaining account (A tried & failed, B already invalid)
+        rt3, _clock3, _sa3, _sb3 = self._make_two_account_runtime(max_failover=1)
+        rt3.pool.mark_invalid("b@gmail.com", "401")
+        port3 = self._start_server(rt3)
+        with mock.patch("gemini_web2api.server.generate", side_effect=UpstreamRateLimited("HTTP 429")):
+            s_503_after, h_503_after, _ = self._request(
+                port3,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-3.6-flash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+        self.assertEqual(s_503_after, 503)
+        self.assertEqual(h_503_after.get("X-Gemini-Account"), "a@gmail.com")
+
     def test_refresh_once_recovers_invalid_account_but_preserves_cooldown(self):
         rt, _clock, sess_a, sess_b = self._make_two_account_runtime()
         rt.pool.mark_invalid("a@gmail.com", "auth expired")
