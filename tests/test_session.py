@@ -1,4 +1,6 @@
 import logging
+from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
@@ -39,7 +41,18 @@ def _valid_html(email: str, xsrf: str = "XSRF_TOK_1", bl: str = "boq_gemini-web-
 class AccountSessionTests(unittest.TestCase):
     def test_auth_error_reexported_and_no_accounts_runtime_import(self):
         self.assertIs(AuthError, CookiesrcAuthError)
-        self.assertNotIn("gemini_web2api.accounts", sys.modules)
+        repo_root = Path(__file__).resolve().parent.parent
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, gemini_web2api.session; assert 'gemini_web2api.accounts' not in sys.modules",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_bootstrap_extracts_xsrf_bl_sapisid_and_uses_u_index_url(self):
         clock = FakeClock(100.0)
