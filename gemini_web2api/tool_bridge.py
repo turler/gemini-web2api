@@ -559,3 +559,44 @@ def parse_reply(text: str, tools: list[dict], forced: str) -> tuple[list[dict], 
         return valid_calls, ""
 
     return [], content_str
+
+
+def retry_suffix(reason: str) -> str:
+    """Return exact Go retry explanation suffix to append to original prompt."""
+    return (
+        f"\n\nYour previous reply could not be used: {reason}. "
+        "Reply again with one JSON object inside a single ```json code fence, "
+        "exactly matching the output schema above, and set every required argument."
+    )
+
+
+def run_bridge(generate_once, prompt: str, tools, mode, forced) -> tuple[list[dict], str]:
+    """Call generate_once(cur_prompt) up to MAX_ATTEMPTS; return (calls, content) or raise InvalidToolCall."""
+    last_reason = "no tool call returned"
+    cur_prompt = prompt
+
+    for attempt in range(MAX_ATTEMPTS):
+        if attempt > 0:
+            cur_prompt = prompt + retry_suffix(last_reason)
+        reply = generate_once(cur_prompt)
+        try:
+            calls, content = parse_reply(reply, tools, forced)
+        except ValueError as exc:
+            last_reason = str(exc)
+            continue
+
+        if calls:
+            return calls, ""
+
+        if mode == "function" and forced:
+            last_reason = f'expected a tool call for "{forced}", got plain text'
+            continue
+        if mode in ("required", "function"):
+            last_reason = "expected at least one tool call, got plain text"
+            continue
+
+        return [], content
+
+    raise InvalidToolCall(
+        f"gemini did not return a valid tool call after {MAX_ATTEMPTS} attempts: {last_reason}"
+    )

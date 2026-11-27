@@ -559,5 +559,157 @@ class ParseReplyTests(unittest.TestCase):
         )
 
 
+class RunBridgeRetryTests(unittest.TestCase):
+    def _done_tools(self):
+        return tb.normalize_tools([
+            {
+                "type": "function",
+                "function": {
+                    "name": "done",
+                    "description": "Finish with answer and document",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "answer": {"type": "string"},
+                            "document": {
+                                "type": "object",
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "body": {"type": "string"},
+                                },
+                                "required": ["title", "body"],
+                            },
+                        },
+                        "required": ["answer", "document"],
+                    },
+                },
+            }
+        ])
+
+    def _write_tools(self):
+        return tb.normalize_tools([
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "Write file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            }
+        ])
+
+    def test_retries_unusable_tool_call(self):
+        tools = self._done_tools()
+        base_prompt = tb.build_prompt(tools, "function", "done", "User: Finish the task")
+        replies = iter([
+            "Sure.",
+            '{"tool_calls":[{"name":"done","arguments":{}}]}',
+            '```json\n{"tool_calls":[{"name":"done","arguments":{"answer":"ok","document":{"title":"T","body":"B"}}}]}\n```',
+        ])
+        seen_prompts = []
+
+        def fake_generate(cur_prompt: str) -> str:
+            seen_prompts.append(cur_prompt)
+            return next(replies)
+
+        calls, content = tb.run_bridge(fake_generate, base_prompt, tools, "function", "done")
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "done")
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]),
+            {"answer": "ok", "document": {"title": "T", "body": "B"}},
+        )
+        self.assertEqual(len(seen_prompts), 3)
+        self.assertEqual(seen_prompts[0], base_prompt)
+        for p in seen_prompts[1:]:
+            self.assertTrue(p.startswith(base_prompt))
+            self.assertIn("Your previous reply could not be used", p)
+            self.assertEqual(p.count("Your previous reply could not be used"), 1)
+        self.assertIn('expected a tool call for "done"', seen_prompts[1])
+        self.assertIn('missing required argument "answer"', seen_prompts[2])
+
+    def test_retries_malformed_tool_call(self):
+        tools = self._write_tools()
+        base_prompt = tb.build_prompt(tools, "auto", "", "User: Write Timer.tsx")
+        replies = iter([
+            '```json\n{"tool_calls":[{"name":"write_file","arguments":{"path":"src/Timer.tsx","content":"<Clock at="{at}" label="t" />"}}]}\n```',
+            '```json\n{"tool_calls":[{"name":"write_file","arguments":{"path":"src/Timer.tsx","content":"export const Timer = ({ at }) => <Clock at={at} label=\\"t\\" />;"}}]}\n```',
+        ])
+        seen_prompts = []
+
+        def fake_generate(cur_prompt: str) -> str:
+            seen_prompts.append(cur_prompt)
+            return next(replies)
+
+        calls, content = tb.run_bridge(fake_generate, base_prompt, tools, "auto", "")
+        self.assertEqual(content, "")
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertIn("not valid JSON", seen_prompts[1])
+        self.assertIn("```json code fence", seen_prompts[1])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"])["content"],
+            'export const Timer = ({ at }) => <Clock at={at} label="t" />;',
+        )
+
+    def test_fails_instead_of_fabricating_tool_call(self):
+        tools = self._done_tools()
+        for mode, forced in (("required", ""), ("function", "done")):
+            with self.subTest(mode=mode, forced=forced):
+                base_prompt = tb.build_prompt(tools, mode, forced, "User: Do it")
+                seen_prompts = []
+
+                def fake_generate(cur_prompt: str) -> str:
+                    seen_prompts.append(cur_prompt)
+                    return "I can help with that."
+
+                with self.assertRaises(tb.InvalidToolCall) as ctx:
+                    tb.run_bridge(fake_generate, base_prompt, tools, mode, forced)
+
+                self.assertEqual(len(seen_prompts), 3)
+                self.assertTrue(
+                    str(ctx.exception).startswith(
+                        "gemini did not return a valid tool call after 3 attempts: "
+                    )
+                )
+
+    def test_auto_tool_choice_keeps_plain_text(self):
+        tools = self._done_tools()
+        base_prompt = tb.build_prompt(tools, "auto", "", "User: Say hello")
+        seen_prompts = []
+
+        def fake_generate(cur_prompt: str) -> str:
+            seen_prompts.append(cur_prompt)
+            return "Just an answer."
+
+        calls, content = tb.run_bridge(fake_generate, base_prompt, tools, "auto", "")
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(content, "Just an answer.")
+
+    def test_run_bridge_does_not_catch_upstream_errors(self):
+        tools = self._done_tools()
+        base_prompt = tb.build_prompt(tools, "required", "", "User: Do it")
+        attempts = 0
+
+        def fake_generate(cur_prompt: str) -> str:
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("HTTP 429")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            tb.run_bridge(fake_generate, base_prompt, tools, "required", "")
+        self.assertEqual(str(ctx.exception), "HTTP 429")
+        self.assertEqual(attempts, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
