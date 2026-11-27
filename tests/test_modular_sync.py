@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs
 
-from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
+from gemini_web2api.config import CONFIG, DEFAULT_CONFIG, validate_multi_account_config
 from gemini_web2api.gemini import _build_headers, _build_payload, _get_url
 from gemini_web2api.server import GeminiHandler, ThreadedServer
 from gemini_web2api.tools import google_contents_to_prompt, messages_to_prompt
@@ -545,6 +545,57 @@ class SingleAccountGoldenTests(unittest.TestCase):
                 "null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
                 "null%2C+null%2C+null%5D%22%5D",
             )
+
+
+class MultiAccountConfigTests(unittest.TestCase):
+    def test_default_config_has_multi_account_keys_and_accounts_none(self):
+        self.assertIsNone(DEFAULT_CONFIG["accounts"])
+        self.assertEqual(DEFAULT_CONFIG["cookie_source"], "file")
+        self.assertEqual(DEFAULT_CONFIG["cdp_url"], "http://127.0.0.1:19222")
+        self.assertEqual(DEFAULT_CONFIG["account_max_concurrency"], 2)
+        self.assertEqual(DEFAULT_CONFIG["account_cooldown_sec"], 60)
+        self.assertEqual(DEFAULT_CONFIG["cookie_refresh_sec"], 300)
+        self.assertEqual(DEFAULT_CONFIG["acquire_timeout_sec"], 120)
+        self.assertEqual(DEFAULT_CONFIG["max_failover"], 1)
+
+    def test_validate_returns_none_when_accounts_unset(self):
+        warnings = []
+        cfg = dict(DEFAULT_CONFIG)
+        cfg["auth_user"] = "1"
+        self.assertIsNone(validate_multi_account_config(cfg, warn=warnings.append))
+        self.assertEqual(warnings, [])
+
+    def test_validate_rejects_invalid_cookie_source_and_invalid_accounts(self):
+        bad_source = dict(DEFAULT_CONFIG, accounts="a@gmail.com:4", cookie_source="bad")
+        with self.assertRaises(ValueError):
+            validate_multi_account_config(bad_source)
+
+        forbidden = dict(
+            DEFAULT_CONFIG,
+            accounts="blocked-demo@gmail.com:0",
+            cookie_source="cdp",
+        )
+        with self.assertRaises(ValueError):
+            validate_multi_account_config(forbidden)
+
+    def test_validate_emits_single_warning_when_legacy_keys_set(self):
+        warnings = []
+        cfg = dict(
+            DEFAULT_CONFIG,
+            accounts="a@gmail.com:4",
+            cookie_source="cdp",
+            auth_user="1",
+            xsrf_token="tok",
+            gemini_bl="custom_bl",
+        )
+        parsed = validate_multi_account_config(cfg, warn=warnings.append)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].email, "a@gmail.com")
+        self.assertEqual(parsed[0].u_index, 4)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("auth_user", warnings[0])
+        self.assertIn("xsrf_token", warnings[0])
+        self.assertIn("gemini_bl", warnings[0])
 
 
 if __name__ == "__main__":
