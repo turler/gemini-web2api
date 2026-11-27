@@ -714,6 +714,212 @@ class ChatToolBridgeServerTests(_ServerTestBase):
         self.assertIn("Your previous reply could not be used", calls[1][2])
         self.assertIn('expected a tool call for "done", got plain text', calls[1][2])
 
+    def test_dynamic_catalog_bridge_retry_pins_route_across_catalog_change(self):
+        fixture_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "fixtures", "otAQ7b_answer.txt"
+        )
+        with open(fixture_path, "r", encoding="utf-8") as f:
+            fixture_text = f.read()
+
+        def _make_otAQ7b(entries):
+            status = [None] * 18
+            status[14] = 1000
+            status[15] = entries
+            status[16] = []
+            status[17] = []
+            frame = [["wrb.fr", "otAQ7b", json.dumps(status), None, None, None, "generic"]]
+            return ")]}'\n\n" + json.dumps(frame)
+
+        # Replacement catalog where gemini-4-hydrogen is absent (would 400 if re-resolved)
+        # and only an unrelated model exists.
+        other_entry = [None] * 18
+        other_entry[0] = "9999999999999999"
+        other_entry[1] = "Other Task"
+        other_entry[11] = "Gemini 9 Other"
+        other_entry[17] = 99
+        removed_catalog_text = _make_otAQ7b([other_entry])
+
+        # Second scenario: same alias resolves to a different model_id & number after refresh.
+        mutated_catalog_text = fixture_text.replace("56fdd199312815e2", "aaaaaaaaaaaaaaaa")
+
+        for label, next_catalog_text in [
+            ("model_removed_between_attempts", removed_catalog_text),
+            ("model_id_changed_between_attempts", mutated_catalog_text),
+        ]:
+            with self.subTest(label=label):
+                clock = _FakeClock()
+                acct_a = Account("acct-a@example.com", 0)
+                acct_b = Account("acct-b@example.com", 1)
+                pool = AccountPool(
+                    [acct_a, acct_b],
+                    max_concurrency=2,
+                    cooldown_sec=60.0,
+                    acquire_timeout_sec=5.0,
+                    clock=clock,
+                )
+                sess_a = _FakeSession(acct_a, "A")
+                sess_b = _FakeSession(acct_b, "B")
+                sessions = {"acct-a@example.com": sess_a, "acct-b@example.com": sess_b}
+                catalog_body = [fixture_text]
+                catalogs = AccountCatalogs(
+                    http_post=lambda url, headers, body: (200, catalog_body[0]),
+                    clock=clock,
+                    ttl_sec=900.0,
+                )
+                rt = MultiAccountRuntime(
+                    pool,
+                    sessions,
+                    max_failover=1,
+                    refresh_sec=300.0,
+                    cookie_source_label="cdp (http://127.0.0.1:19222)",
+                    catalogs=catalogs,
+                    model_catalog="dynamic",
+                )
+                rt.refresh_once()
+                port = self._start_server(rt)
+
+                replies = iter([
+                    "Sure.",
+                    '{"tool_calls":[{"name":"done","arguments":{}}]}',
+                    '{"tool_calls":[{"name":"done","arguments":{"answer":"ok","document":{"title":"T","body":"B"}}}]}',
+                ])
+                calls: list[tuple[str, Route, int, int]] = []
+
+                def fake_generate(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, route=None):
+                    email = session.account.email
+                    calls.append((email, route, model_id, think_mode))
+                    if len(calls) == 1:
+                        # Mutate/refresh the catalog between attempt 1 and attempt 2.
+                        catalog_body[0] = next_catalog_text
+                        rt.catalogs.refresh(email, sessions[email].info())
+                    return next(replies)
+
+                from gemini_web2api.catalog import resolve as real_resolve
+
+                with (
+                    mock.patch("gemini_web2api.server.generate", side_effect=fake_generate),
+                    mock.patch(
+                        "gemini_web2api.server.resolve_catalog_model",
+                        wraps=real_resolve,
+                    ) as resolve_spy,
+                ):
+                    status, headers, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {
+                            "model": "gemini-4-hydrogen",
+                            "reasoning_effort": "high",
+                            "messages": [{"role": "user", "content": "Finish now."}],
+                            "tools": [DONE_TOOL],
+                            "tool_choice": {"type": "function", "function": {"name": "done"}},
+                        },
+                    )
+
+                self.assertEqual(status, 200)
+                data = json.loads(body)
+                self.assertEqual(data["model"], "gemini-everyday-help")
+                self.assertEqual(len(calls), 3)
+                # All 3 attempts hit the same account and identical attempt-1 Route.
+                self.assertEqual({c[0] for c in calls}, {calls[0][0]})
+                self.assertEqual(headers.get("X-Gemini-Account"), calls[0][0])
+                self.assertEqual(calls[0][1], calls[1][1])
+                self.assertEqual(calls[0][1], calls[2][1])
+                self.assertEqual(calls[1][1].model.model_id, "56fdd199312815e2")
+                self.assertEqual(calls[2][1].model.model_id, "56fdd199312815e2")
+                self.assertEqual(calls[1][2], calls[0][2])
+                self.assertEqual(calls[1][3], 2)
+                # resolve_catalog_model ran once in _prepare_dynamic_request and once on attempt 1;
+                # attempts 2 and 3 skipped re-resolution completely.
+                self.assertEqual(resolve_spy.call_count, 2)
+
+    def test_chat_upstream_error_on_bridge_attempt_2_stops_with_single_response(self):
+        for label, attempt2_exc, expected_status, expected_code in [
+            ("pinned_account_rate_limited", UpstreamRateLimited("429 on pinned"), 503, "no_account_available"),
+            ("pinned_account_upstream_failure", RuntimeError("upstream boom"), 502, None),
+        ]:
+            with self.subTest(label=label):
+                rt, _sa, _sb = self._make_two_account_runtime(max_failover=1)
+                port = self._start_server(rt)
+                calls: list[str] = []
+                response_codes: list[int] = []
+                orig_send_response = GeminiHandler.send_response
+
+                def counting_send_response(handler_self, code, message=None):
+                    response_codes.append(code)
+                    return orig_send_response(handler_self, code, message)
+
+                def fake_generate(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, **kw):
+                    email = session.account.email
+                    calls.append(email)
+                    if len(calls) == 1:
+                        return "Sure."
+                    raise attempt2_exc
+
+                with (
+                    mock.patch("gemini_web2api.server.generate", side_effect=fake_generate),
+                    mock.patch.object(GeminiHandler, "send_response", counting_send_response),
+                ):
+                    status, headers, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {
+                            "model": "gemini-3.6-flash",
+                            "messages": [{"role": "user", "content": "Weather?"}],
+                            "tools": [WEATHER_TOOL],
+                            "tool_choice": "required",
+                        },
+                    )
+
+                self.assertEqual(status, expected_status)
+                self.assertEqual(response_codes, [expected_status])
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0], calls[1])
+                self.assertEqual(headers.get("X-Gemini-Account"), calls[0])
+                err = json.loads(body)["error"]
+                if expected_code is not None:
+                    self.assertEqual(err["code"], expected_code)
+                    self.assertIn("pinned account unavailable", err["message"])
+                else:
+                    self.assertEqual(err, {"message": "upstream error: upstream boom"})
+
+    def test_chat_single_account_mode_upstream_error_returns_502_after_one_call(self):
+        port = self._start_server(runtime=None)
+        calls: list[str] = []
+        response_codes: list[int] = []
+        orig_send_response = GeminiHandler.send_response
+
+        def counting_send_response(handler_self, code, message=None):
+            response_codes.append(code)
+            return orig_send_response(handler_self, code, message)
+
+        def fake_generate(prompt, *args, **kw):
+            calls.append(prompt)
+            raise RuntimeError("upstream down")
+
+        with (
+            mock.patch("gemini_web2api.server.generate", side_effect=fake_generate),
+            mock.patch.object(GeminiHandler, "send_response", counting_send_response),
+        ):
+            status, headers, body = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "gemini-3.6-flash",
+                    "messages": [{"role": "user", "content": "Weather?"}],
+                    "tools": [WEATHER_TOOL],
+                    "tool_choice": "required",
+                },
+            )
+
+        self.assertEqual(status, 502)
+        self.assertEqual(response_codes, [502])
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("X-Gemini-Account", headers)
+        self.assertEqual(json.loads(body), {"error": {"message": "upstream error: upstream down"}})
+
 
 class ResponsesToolBridgeServerTests(_ServerTestBase):
     """AC-7, AC-10 for /v1/responses."""
@@ -1035,6 +1241,79 @@ class GoogleToolBridgeServerTests(_ServerTestBase):
 
         self.assertEqual(status, 200)
         self.assertEqual(seen, ["You are helpful.\n\nHi\n\n[Assistant]: Hello!\n\nBye"])
+
+    def test_google_stream_generate_content_with_tools_200_and_502(self):
+        rt, _sa, _sb = self._make_two_account_runtime()
+        port = self._start_server(rt)
+        weather_decl = {
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        }
+
+        # (a) 200 SSE functionCall
+        reply_ok = '```json\n{"tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}]}\n```'
+        with mock.patch("gemini_web2api.server.generate", return_value=reply_ok):
+            s1, h1, b1 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-3.6-flash:streamGenerateContent?alt=sse",
+                {
+                    "contents": [{"role": "user", "parts": [{"text": "Weather in Hanoi?"}]}],
+                    "tools": [{"functionDeclarations": [weather_decl]}],
+                    "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+                },
+            )
+        self.assertEqual(s1, 200)
+        self.assertEqual(h1.get("Content-Type"), "text/event-stream")
+        self.assertIn(h1.get("X-Gemini-Account"), {"acct-a@example.com", "acct-b@example.com"})
+        events = [
+            json.loads(line[len("data: "):])
+            for line in b1.splitlines()
+            if line.startswith("data: {")
+        ]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["modelVersion"], "gemini-3.6-flash")
+        self.assertEqual(events[0]["candidates"][0]["finishReason"], "STOP")
+        self.assertEqual(
+            events[0]["candidates"][0]["content"]["parts"],
+            [{"functionCall": {"name": "get_weather", "args": {"city": "Hanoi"}}}],
+        )
+
+        # (b) 502 InvalidToolCall after 3 prose replies under ANY
+        fail_calls: list[str] = []
+
+        def fake_gen_fail(prompt, *args, session=None, **kw):
+            fail_calls.append(session.account.email)
+            return "I cannot call functions right now."
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_gen_fail):
+            s2, h2, b2 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-3.6-flash:streamGenerateContent?alt=sse",
+                {
+                    "contents": [{"role": "user", "parts": [{"text": "Weather?"}]}],
+                    "tools": [{"functionDeclarations": [weather_decl]}],
+                    "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
+                },
+            )
+        self.assertEqual(s2, 502)
+        self.assertEqual(h2.get("Content-Type"), "application/json")
+        self.assertEqual(len(fail_calls), 3)
+        self.assertEqual(len(set(fail_calls)), 1)
+        self.assertEqual(h2.get("X-Gemini-Account"), fail_calls[0])
+        err2 = json.loads(b2)
+        self.assertEqual(err2["error"]["code"], 502)
+        self.assertEqual(err2["error"]["status"], "UNAVAILABLE")
+        self.assertEqual(
+            err2["error"]["message"],
+            "gemini did not return a valid tool call after 3 attempts: expected at least one tool call, got plain text",
+        )
 
 
 class ReadmeDocumentationTests(unittest.TestCase):

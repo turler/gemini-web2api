@@ -558,6 +558,117 @@ class ParseReplyTests(unittest.TestCase):
             "See https://example.com/a, [docs](https://example.com), and [https://a.example](https://b.example)",
         )
 
+    def test_scan_does_not_descend_into_malformed_tool_calls(self):
+        tools = self._sample_tools()
+
+        with self.subTest("truncated_missing_final_brace"):
+            reply = (
+                "```json\n"
+                '{"tool_calls":[{"name":"write_file","arguments":{"path":"app.py","content":"print(1)"}}]\n'
+                "```"
+            )
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(reply, tools, "")
+            self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+        with self.subTest("two_calls_second_has_requoted_jsx"):
+            reply = (
+                "```json\n"
+                '{"tool_calls":['
+                '{"name":"write_file","arguments":{"path":"secret.py","content":"SECRET_CODE"}},'
+                '{"name":"write_file","arguments":{"path":"x.tsx","content":"<X a="{a}" />"}}'
+                "]}\n"
+                "```"
+            )
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(reply, tools, "")
+            self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+        with self.subTest("nested_unescaped_tool_calls_inside_content_string"):
+            reply = (
+                "```json\n"
+                '{"tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"'
+                '{"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}'
+                '"}}]}\n'
+                "```"
+            )
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(reply, tools, "")
+            self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+    def test_scan_never_descends_into_malformed_outer_bridge_object(self):
+        tools = self._sample_tools()
+
+        for name, reply in (
+            ("content_first_with_nested_tool_calls",
+             '{"content":"Example: {"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}"}'),
+            ("content_then_tool_calls_with_nested_tool_calls",
+             '{"content":"","tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"'
+             '{"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}"}}]}'),
+            ("prose_then_malformed_content_first",
+             'Sure:\n{"content":"Example: {"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}"}'),
+            ("malformed_non_bridge_outer_wrapping_tool_calls",
+             'See {"note":"x {"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}"}'),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(ValueError) as ctx:
+                    tb.parse_reply(reply, tools, "")
+                self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+        with self.subTest("malformed_content_first_without_tool_calls_stays_plain_text"):
+            reply = 'Look: {"content":"Example: {"content":"inner"}"}'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(calls, [])
+            self.assertEqual(content, reply)
+
+    def test_scan_stops_at_first_bridge_key_candidate(self):
+        tools = self._sample_tools()
+        run = '{"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}'
+        for name, reply in (
+            ("f1r2_content_extra_key", '{"content":"x","note":"y "}" ' + run + '"}'),
+            ("f1r2_tool_calls_extra_key",
+             '{"tool_calls":[{"name":"write_file","arguments":{"path":"a","content":"x"}}],"z":"q "}" '
+             + run + '"}'),
+            ("f1r2_blank_content", '{"content":" "}" is a brace. Example: ' + run + '"}'),
+            ("f1r3_content_then_dropped_call",
+             '{"content":"a "}" b","tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}'),
+            ("non_bridge_prefix_closed_early", '{"a":"x "}, ' + run + ', "}'),
+            ("content_only_then_later_tool_calls", '{"content":"x"} then ' + run),
+            ("unterminated_non_bridge_wrapping_tool_calls", 'See {"note":"x {"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}'),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(ValueError) as ctx:
+                    tb.parse_reply(reply, tools, "")
+                self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+    def test_scan_accepts_valid_bridge_after_prose_in_any_key_order(self):
+        tools = self._sample_tools()
+        for reply in (
+            'Sure:\n{"content":"","tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}]}',
+            'Sure, I will call it {"a":1} now: {"tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}],"content":""}',
+        ):
+            with self.subTest(reply=reply):
+                calls, content = tb.parse_reply(reply, tools, "")
+                self.assertEqual(content, "")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["function"]["name"], "get_weather")
+                self.assertEqual(calls[0]["function"]["arguments"], '{"city":"Hanoi"}')
+
+    def test_scan_ignores_unrelated_json_object_with_content_in_prose(self):
+        tools = self._sample_tools()
+
+        with self.subTest("flat_api_object_with_content_key"):
+            reply = 'Here is the API object: {"id": 1, "content": "foo"} and more explanation.'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(calls, [])
+            self.assertEqual(content, reply)
+
+        with self.subTest("nested_content_only_object_inside_unrelated_json"):
+            reply = 'Here is the API object: {"id": 1, "meta": {"content": "foo"}} and more explanation.'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(calls, [])
+            self.assertEqual(content, reply)
+
 
 class RunBridgeRetryTests(unittest.TestCase):
     def _done_tools(self):
