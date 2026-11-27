@@ -238,8 +238,13 @@ def parse_catalog(body: str) -> tuple[list[CatalogModel], list[str]]:
     if not isinstance(status, list) or not status:
         raise CatalogError("malformed otAQ7b status payload")
 
-    if len(status) > 14 and status[14] is not None and status[14] != 1000:
-        raise CatalogError(f"account cannot select models (status={status[14]})")
+    if len(status) > 14 and status[14] is not None:
+        status_code = status[14]
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            if status_code != 1000:
+                raise CatalogError(f"account cannot select models (status={status_code})")
+        else:
+            raise CatalogError("account cannot select models (invalid status)")
 
     if len(status) <= 15 or not isinstance(status[15], list):
         raise CatalogError("otAQ7b missing model entries list")
@@ -294,7 +299,7 @@ def parse_catalog(body: str) -> tuple[list[CatalogModel], list[str]]:
     base_names: list[str] = []
     counts: dict[str, int] = {}
     for model_id, category, display, _number in raw_entries:
-        base_slug = _slug(display or category)
+        base_slug = _slug(display) or _slug(category) or _slug(model_id)
         base = _gemini_prefixed(base_slug) if base_slug else _gemini_prefixed(model_id.lower())
         base_names.append(base)
         counts[base] = counts.get(base, 0) + 1
@@ -302,7 +307,8 @@ def parse_catalog(body: str) -> tuple[list[CatalogModel], list[str]]:
     models: list[CatalogModel] = []
     for (model_id, category, display, number), base in zip(raw_entries, base_names):
         if counts[base] > 1:
-            canonical = f"{base}-{model_id[:8].lower()}"
+            suffix = _slug(model_id)[:8] or model_id[:8].lower()
+            canonical = f"{base}-{suffix}"
         else:
             canonical = base
         aliases = _build_aliases(canonical, model_id, category, display)
@@ -415,13 +421,16 @@ def _default_http_post(url: str, headers: dict[str, str], body: str) -> tuple[in
     except CatalogError:
         raise
     except urllib.error.HTTPError as exc:
-        final_url = exc.geturl() if hasattr(exc, "geturl") else ""
-        if (
-            isinstance(final_url, str)
-            and urllib.parse.urlparse(final_url).hostname == "accounts.google.com"
-        ):
-            raise CatalogSessionError("otAQ7b redirected to accounts.google.com") from None
-        return exc.code, ""
+        try:
+            final_url = exc.geturl() if hasattr(exc, "geturl") else ""
+            if (
+                isinstance(final_url, str)
+                and urllib.parse.urlparse(final_url).hostname == "accounts.google.com"
+            ):
+                raise CatalogSessionError("otAQ7b redirected to accounts.google.com") from None
+            return exc.code, ""
+        finally:
+            exc.close()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise CatalogError(f"otAQ7b request failed: {type(exc).__name__}") from None
 
@@ -496,12 +505,29 @@ def fetch_catalog(
     return parse_catalog(text)
 
 
+def _log_skipped(email: str, skipped: list[str]) -> None:
+    if not skipped:
+        return
+    from . import gemini as _gemini
+
+    n = len(skipped)
+    noun = "entry" if n == 1 else "entries"
+    notes = "; ".join(note.replace("\r", " ").replace("\n", " ") for note in skipped)
+    msg = f"catalog {email}: skipped {n} {noun}: {notes}"
+    if len(msg) > 300:
+        msg = msg[:297] + "..."
+    _gemini.log(msg)
+
+
 @dataclass
 class _AccountCatalogState:
     models: list[CatalogModel] = field(default_factory=list)
     fetched_at: float | None = None
     last_error: str | None = None
     sinfo: SessionInfo | None = None
+    generation: int = 0
+    in_flight: int = 0
+    last_attempt_at: float | None = None
 
 
 class AccountCatalogs:
@@ -513,12 +539,58 @@ class AccountCatalogs:
         http_post: Callable[[str, dict[str, str], str], tuple[int, str]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         ttl_sec: float = 900.0,
+        retry_backoff_sec: float = 60.0,
     ) -> None:
         self._http_post = http_post
         self._clock = clock
         self._ttl_sec = float(ttl_sec)
+        self._retry_backoff_sec = float(retry_backoff_sec)
         self._lock = threading.Lock()
         self._entries: dict[str, _AccountCatalogState] = {}
+
+    def _fetch_and_apply(
+        self,
+        email: str,
+        sinfo: SessionInfo,
+        expected_gen: int,
+        *,
+        reraise: bool,
+    ) -> list[CatalogModel]:
+        models: list[CatalogModel] | None = None
+        skipped: list[str] = []
+        err_text: str | None = None
+        exc_to_raise: Exception | None = None
+        applied = False
+        try:
+            models, skipped = fetch_catalog(sinfo, http_post=self._http_post)
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            exc_to_raise = exc
+        finally:
+            now = self._clock()
+            with self._lock:
+                entry = self._entries.get(email)
+                if entry is not None:
+                    entry.in_flight = max(0, entry.in_flight - 1)
+                    if entry.generation == expected_gen:
+                        if exc_to_raise is None and models is not None:
+                            entry.models = list(models)
+                            entry.fetched_at = now
+                            entry.last_error = None
+                            entry.last_attempt_at = now
+                            applied = True
+                        elif err_text is not None:
+                            entry.last_error = err_text
+                            entry.last_attempt_at = now
+                    result = list(entry.models)
+                else:
+                    result = []
+
+        if applied and skipped:
+            _log_skipped(email, skipped)
+        if exc_to_raise is not None and reraise:
+            raise exc_to_raise
+        return result
 
     def refresh(self, email: str, sinfo: SessionInfo) -> list[CatalogModel]:
         with self._lock:
@@ -527,46 +599,42 @@ class AccountCatalogs:
                 entry = _AccountCatalogState()
                 self._entries[email] = entry
             entry.sinfo = sinfo
+            entry.generation += 1
+            expected_gen = entry.generation
+            entry.in_flight += 1
 
-        try:
-            models, _skipped = fetch_catalog(sinfo, http_post=self._http_post)
-        except Exception as exc:
-            err_text = f"{type(exc).__name__}: {exc}"
-            with self._lock:
-                entry = self._entries.setdefault(email, _AccountCatalogState(sinfo=sinfo))
-                entry.last_error = err_text
-            raise
-
-        now = self._clock()
-        with self._lock:
-            entry = self._entries.setdefault(email, _AccountCatalogState(sinfo=sinfo))
-            entry.models = list(models)
-            entry.fetched_at = now
-            entry.last_error = None
-            return list(entry.models)
+        return self._fetch_and_apply(email, sinfo, expected_gen, reraise=True)
 
     def models(self, email: str) -> list[CatalogModel]:
         refresh_sinfo: SessionInfo | None = None
+        expected_gen = 0
         with self._lock:
             entry = self._entries.get(email)
             if entry is None:
                 return []
+            now = self._clock()
             is_stale = (
                 entry.fetched_at is None
-                or (self._clock() - entry.fetched_at) >= self._ttl_sec
+                or (now - entry.fetched_at) >= self._ttl_sec
             )
-            if is_stale and entry.sinfo is not None:
+            in_backoff = (
+                entry.last_error is not None
+                and entry.last_attempt_at is not None
+                and (now - entry.last_attempt_at) < self._retry_backoff_sec
+            )
+            if (
+                is_stale
+                and entry.sinfo is not None
+                and entry.in_flight == 0
+                and not in_backoff
+            ):
                 refresh_sinfo = entry.sinfo
+                expected_gen = entry.generation
+                entry.in_flight += 1
+            else:
+                return list(entry.models)
 
-        if refresh_sinfo is not None:
-            try:
-                self.refresh(email, refresh_sinfo)
-            except Exception:
-                pass
-
-        with self._lock:
-            entry = self._entries.get(email)
-            return list(entry.models) if entry is not None else []
+        return self._fetch_and_apply(email, refresh_sinfo, expected_gen, reraise=False)
 
     def union(self) -> list[CatalogModel]:
         with self._lock:
