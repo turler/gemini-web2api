@@ -3,7 +3,9 @@ import logging
 import os
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from gemini_web2api.cookiesrc import AuthError, CdpCookieSource, FileCookieSource
 
@@ -216,6 +218,125 @@ class CdpCookieSourceTests(unittest.TestCase):
         with self.assertRaises(AuthError) as ctx:
             src.get_cookie_header()
         self.assertIn("cdp unreachable", str(ctx.exception))
+
+    def test_cdp_ws_timeout_treated_as_unreachable_via_seam_and_fake_websockets(self):
+        # Subcase 1: via ws_call seam raising TimeoutError
+        clock = FakeClock(100.0)
+        should_timeout = False
+
+        def fake_fetch_version(_url: str) -> dict:
+            return {"webSocketDebuggerUrl": "ws://127.0.0.1:19222/devtools/browser/abc"}
+
+        def fake_ws_call(_ws_url: str, payload: dict) -> dict:
+            if should_timeout:
+                raise TimeoutError("ws timed out")
+            return {"id": payload["id"], "result": {"cookies": self._make_cookies()}}
+
+        src = CdpCookieSource(
+            "http://127.0.0.1:19222",
+            refresh_sec=300.0,
+            clock=clock,
+            fetch_version=fake_fetch_version,
+            ws_call=fake_ws_call,
+            ws_timeout_sec=4.0,
+        )
+        good = src.get_cookie_header()
+        should_timeout = True
+        clock.now = 450.0
+        with self.assertLogs("gemini_web2api.cookiesrc", level="WARNING") as cm:
+            cached = src.get_cookie_header()
+        self.assertEqual(cached, good)
+        joined = "\n".join(cm.output)
+        self.assertIn("TimeoutError", joined)
+        for secret in (FAKE_PSID, FAKE_PSIDTS, FAKE_SAPISID, FAKE_OTHER):
+            self.assertNotIn(secret, joined)
+
+        fresh_src = CdpCookieSource(
+            "http://127.0.0.1:19222",
+            fetch_version=fake_fetch_version,
+            ws_call=fake_ws_call,
+        )
+        with self.assertRaises(AuthError) as ctx:
+            fresh_src.get_cookie_header()
+        self.assertIn("cdp unreachable", str(ctx.exception))
+
+        # Subcase 2: via fake websockets.sync.client module in sys.modules
+        connect_calls: list[dict] = []
+        recv_timeouts: list[float | None] = []
+        ws_timeout_mode = False
+        cookies_data = self._make_cookies()
+
+        class FakeWS:
+            def __init__(self) -> None:
+                self._req_id = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+            def send(self, raw: str) -> None:
+                self._req_id = json.loads(raw)["id"]
+
+            def recv(self, timeout=None) -> str:
+                recv_timeouts.append(timeout)
+                if ws_timeout_mode:
+                    raise TimeoutError("recv timed out")
+                return json.dumps({"id": self._req_id, "result": {"cookies": cookies_data}})
+
+        def fake_connect(ws_url: str, **kwargs):
+            connect_calls.append({"ws_url": ws_url, **kwargs})
+            return FakeWS()
+
+        fake_ws_pkg = types.ModuleType("websockets")
+        fake_ws_sync = types.ModuleType("websockets.sync")
+        fake_ws_client = types.ModuleType("websockets.sync.client")
+        fake_ws_client.connect = fake_connect  # type: ignore[attr-defined]
+        fake_ws_sync.client = fake_ws_client  # type: ignore[attr-defined]
+        fake_ws_pkg.sync = fake_ws_sync  # type: ignore[attr-defined]
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "websockets": fake_ws_pkg,
+                "websockets.sync": fake_ws_sync,
+                "websockets.sync.client": fake_ws_client,
+            },
+        ):
+            clock2 = FakeClock(100.0)
+            real_src = CdpCookieSource(
+                "http://127.0.0.1:19222",
+                refresh_sec=300.0,
+                clock=clock2,
+                fetch_version=fake_fetch_version,
+                ws_timeout_sec=3.5,
+            )
+            good2 = real_src.get_cookie_header()
+            self.assertEqual(len(connect_calls), 1)
+            self.assertEqual(connect_calls[0].get("open_timeout"), 3.5)
+            self.assertEqual(connect_calls[0].get("close_timeout"), 3.5)
+            self.assertEqual(len(recv_timeouts), 1)
+            self.assertIsNotNone(recv_timeouts[0])
+            self.assertGreater(recv_timeouts[0], 0.0)
+            self.assertLessEqual(recv_timeouts[0], 3.5)
+
+            ws_timeout_mode = True
+            clock2.now = 450.0
+            with self.assertLogs("gemini_web2api.cookiesrc", level="WARNING"):
+                cached2 = real_src.get_cookie_header()
+            self.assertEqual(cached2, good2)
+
+            no_cache_src = CdpCookieSource(
+                "http://127.0.0.1:19222",
+                fetch_version=fake_fetch_version,
+                ws_timeout_sec=2.5,
+            )
+            with self.assertRaises(AuthError) as ctx2:
+                no_cache_src.get_cookie_header()
+            self.assertIn("cdp unreachable", str(ctx2.exception))
+
+        self.assertNotIn("websockets", sys.modules)
 
     def test_module_imports_without_websockets_installed(self):
         self.assertNotIn("websockets", sys.modules)

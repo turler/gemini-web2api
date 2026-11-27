@@ -33,14 +33,25 @@ def _default_fetch_version(url: str) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _default_ws_call(ws_url: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _default_ws_call(
+    ws_url: str, payload: dict[str, Any], *, timeout: float = 10.0
+) -> dict[str, Any]:
     from websockets.sync.client import connect
 
-    with connect(ws_url, max_size=None) as ws:
+    with connect(
+        ws_url,
+        max_size=None,
+        open_timeout=timeout,
+        close_timeout=timeout,
+    ) as ws:
         ws.send(json.dumps(payload))
         target_id = payload["id"]
+        deadline = time.monotonic() + timeout
         while True:
-            msg = json.loads(ws.recv())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("CDP websocket recv timed out")
+            msg = json.loads(ws.recv(timeout=remaining))
             if isinstance(msg, dict) and msg.get("id") == target_id:
                 return msg
 
@@ -56,12 +67,22 @@ class CdpCookieSource:
         clock: Callable[[], float] = time.monotonic,
         fetch_version: Callable[[str], dict[str, Any]] | None = None,
         ws_call: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        ws_timeout_sec: float = 10.0,
     ) -> None:
+        if isinstance(ws_timeout_sec, bool) or ws_timeout_sec <= 0:
+            raise ValueError(f"ws_timeout_sec must be > 0, got {ws_timeout_sec!r}")
         self._cdp_url = cdp_url.rstrip("/")
         self._refresh_sec = refresh_sec
         self._clock = clock
         self._fetch_version = fetch_version or _default_fetch_version
-        self._ws_call = ws_call or _default_ws_call
+        self._ws_timeout_sec = float(ws_timeout_sec)
+        if ws_call is not None:
+            self._ws_call = ws_call
+        else:
+            timeout = self._ws_timeout_sec
+            self._ws_call = lambda ws_url, payload: _default_ws_call(
+                ws_url, payload, timeout=timeout
+            )
         self._lock = threading.Lock()
         self._last_header: str | None = None
         self._fetched_at: float = 0.0
