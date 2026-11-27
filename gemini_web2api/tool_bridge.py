@@ -506,19 +506,45 @@ def parse_reply(text: str, tools: list[dict], forced: str) -> tuple[list[dict], 
     # Scan every '{': a valid non-bridge object is skipped past its end; a malformed
     # outer bridge candidate ('{' whose first key is tool_calls/content), or any
     # malformed object wrapping a "tool_calls" key, stops the scan so nothing inside
-    # it (e.g. an unescaped nested tool_calls) is ever used.
+    # it (e.g. an unescaped nested tool_calls) is ever used. When the text has a
+    # "tool_calls" key, the FIRST bridge-key candidate decides: accepted or error,
+    # never a later (possibly nested/example) one.
+    # A skipped non-bridge prefix object may be a string that closed early
+    # ('{"a":"x "}, {"tool_calls":...}, "}'): its real end is a '}' after the
+    # candidate, so such a candidate is rejected.
+    skipped = False
     pos = cleaned.find("{") if payload is None else -1
     while pos >= 0:
         obj = _extract_first_json_object(cleaned[pos:])
         obj_err = "unterminated JSON object"
+        if has_tool_calls_key and _OUTER_BRIDGE_OBJ_RE.match(cleaned, pos):
+            if obj:
+                payload, obj_err = _decode_bridge_payload(obj, strict_keys=True)
+                obj_err = obj_err or "not a valid tool_calls/content object"
+                stray = _TOOL_CALLS_KEY_RE.search(cleaned, 0, pos) or (
+                    payload is not None
+                    and "tool_calls" not in payload
+                    and _TOOL_CALLS_KEY_RE.search(cleaned, pos + len(obj))
+                ) or (skipped and "}" in cleaned[pos + len(obj):])
+                if stray:
+                    payload, obj_err = None, "JSON outside the bridge object"
+            if payload is None:
+                err_detail = err_detail or obj_err
+            break
         if obj:
             payload, obj_err = _decode_bridge_payload(obj, strict_keys=True)
             if payload is not None:
                 break
             if not obj_err:
+                skipped = True
                 pos = cleaned.find("{", pos + len(obj))
                 continue
-        if _OUTER_BRIDGE_OBJ_RE.match(cleaned, pos) or _TOOL_CALLS_KEY_RE.search(obj):
+        # An unterminated object runs to the end, so it wraps any later "tool_calls".
+        if (
+            _OUTER_BRIDGE_OBJ_RE.match(cleaned, pos)
+            or _TOOL_CALLS_KEY_RE.search(obj)
+            or (has_tool_calls_key and not obj)
+        ):
             err_detail = err_detail or obj_err
             break
         pos = cleaned.find("{", pos + 1)

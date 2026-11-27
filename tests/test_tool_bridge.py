@@ -621,6 +621,26 @@ class ParseReplyTests(unittest.TestCase):
             self.assertEqual(calls, [])
             self.assertEqual(content, reply)
 
+    def test_scan_stops_at_first_bridge_key_candidate(self):
+        tools = self._sample_tools()
+        run = '{"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}'
+        for name, reply in (
+            ("f1r2_content_extra_key", '{"content":"x","note":"y "}" ' + run + '"}'),
+            ("f1r2_tool_calls_extra_key",
+             '{"tool_calls":[{"name":"write_file","arguments":{"path":"a","content":"x"}}],"z":"q "}" '
+             + run + '"}'),
+            ("f1r2_blank_content", '{"content":" "}" is a brace. Example: ' + run + '"}'),
+            ("f1r3_content_then_dropped_call",
+             '{"content":"a "}" b","tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}'),
+            ("non_bridge_prefix_closed_early", '{"a":"x "}, ' + run + ', "}'),
+            ("content_only_then_later_tool_calls", '{"content":"x"} then ' + run),
+            ("unterminated_non_bridge_wrapping_tool_calls", 'See {"note":"x {"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}'),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(ValueError) as ctx:
+                    tb.parse_reply(reply, tools, "")
+                self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
     def test_scan_accepts_valid_bridge_after_prose_in_any_key_order(self):
         tools = self._sample_tools()
         for reply in (
