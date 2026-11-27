@@ -122,3 +122,39 @@ Inspected directly with `/usr/bin/python3`:
 ## Decisions (Stream s1-catalog)
 
 - **ADR-101 (Pinned alias tuple ordering & slug trim):** `catalog._build_aliases` follows the plan's pinned fixture table (ordered deduplicated lowercased tuple excluding `canonical`: `model_id`, `category`/slug/prefixed, `display`/slug/prefixed, versioned `gemini-<version>-<slug(category)>`) rather than a sorted set containing `canonical`. Because `resolve` checks canonical name and `model_id` in Pass 1 before checking `aliases` in Pass 2, excluding `canonical` from `aliases` has identical resolution semantics (and colliding canonical names get suffixed with `-{id[:8]}`, keeping the unsuffixed base in `aliases` so ambiguous queries still reject). `_slug` trims `'-'` only (matching Go `geminiModelNames`).
+
+
+---
+
+# Research Notes — Go Tool Bridge (g2a-toolbridge)
+
+Captured from worktree `swarm/g2a-toolbridge/plan` (base commit `eb35020`).
+Baseline gate: `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests` -> **145 tests OK** (2.55s, system Python, stdlib only; `httpx`/`websockets` not installed).
+
+## In-Scope Files & Symbols Verified (file:line)
+
+- `gemini_web2api/tools.py` (344 lines)
+  - Keep untouched (image helpers): `MAX_IMAGE_B64_SIZE` (L10), `_compress_b64_if_needed` (L13-33), `_decode_data_url` (L56-68), `_image_from_url` (L71-76), `_image_from_part` (L79-101).
+  - Keep non-tool behavior byte-identical: `messages_to_prompt` (L104-168; keep signature `(messages, tools=None, tool_choice=None)` and L132-168 message formatting; remove unused old `# Tool Use` block L112-130), `google_contents_to_prompt` (L236-304; keep `systemInstruction` + `contents` non-tool formatting; remove unused old `build_tool_prompt` path L244-270).
+  - Remove unused old tool helpers: `_build_tool_choice_instruction` (L36-53), `parse_tool_calls` (L171-194), `build_tool_prompt` (L200-216), `_google_tool_choice_instruction` (L219-233), `parse_google_function_calls` (L307-344), unused `import uuid` (L4).
+  - Grep confirmed ZERO other callers in `gemini_web2api/` or `tests/` outside `server.py:23` and `tests/test_modular_sync.py:28,403`.
+- `gemini_web2api/server.py` (1650 lines)
+  - Import line: L23 (`from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls`).
+  - Pooled execution: `_execute_pooled` (L346-493) — returns `(result, email, canonical_name)` in dynamic mode, `(result, email)` in static mode, or `None` after sending 400/502/503 HTTP response; `_stream_pooled` (L495-660).
+  - `_handle_chat` (L828-1080): tools check L859-861; streaming bypass when no tools or `tool_choice == "none"` at L871 (pooled) and L1019 (single-account); tool parsing L1057-1063; buffered stream emission L1065-1071 (currently emits a single chunk with `finish_reason` — must change per AC-9 to per-call delta chunk + final `finish_reason: "tool_calls"` chunk + `[DONE]`).
+  - `_handle_responses` (L1083-1370): input conversion L1114-1152 (`function_call_output` already sets `tool_call_id`; add top-level `type == "function_call"` handling); tool normalization L1153-1158; parse L1215-1217; output items L1221-1228 (`function_call` items); SSE events L1230-1365 (already handles `function_call` items cleanly).
+  - `_handle_google_generate` (L1373-1642): toolConfig check L1404-1407; non-tool streaming L1417/L1567; parse & `functionCall` response parts L1607-1619.
+- Existing tests touching old tool format (ONLY 2 locations across all 145 tests):
+  - `tests/test_multi_account_server.py:516-569` (`test_tool_calling_non_stream_and_stream_in_multi_account_mode`): L519 uses old ```` ```tool_call ```` reply; L567 asserts single-chunk `chunks[0]["choices"][0]["finish_reason"] == "tool_calls"` (update to bridge JSON reply and multi-chunk delta + final `chunks[-1]` `finish_reason == "tool_calls"`).
+  - `tests/test_modular_sync.py:403-458` (`test_responses_function_call_stream_has_complete_event_sequence`): L403 mocks `gemini_web2api.server.parse_tool_calls` (update to remove `parse_tool_calls` patch and return a bridge JSON reply from `server.generate`).
+- Existing non-tool prompt tests (MUST stay untouched & passing):
+  - `tests/test_modular_sync.py:88-155` (`MessageParsingTests` for `messages_to_prompt` and `google_contents_to_prompt` image extraction).
+- `README.md` (384 lines): existing `## Tool Calling` section at L313-328 (just a 14-line SDK snippet — expand with bridge behavior, retries, 502 meaning, history format).
+- Reference Python prototype in repo: `docs/research/scripts/tool_bridge_ab.py` (236 lines) — confirms verbatim Go prompt wording and utility logic.
+
+## Captured Non-Tool Golden Prompts on `main` (`eb35020`, for AC-10)
+
+- Chat (`system` + `user` + `assistant` + `user`): `'[System instruction]: Be concise.\n\nHello\n\n[Assistant]: Hi there!\n\nHow are you?'`
+- Responses (`instructions` + `input`): `'[System instruction]: Follow rules.\n\nSummarize.'`
+- Google (`systemInstruction` + `user`/`model`/`user`): `'You are helpful.\n\nHi\n\n[Assistant]: Hello!\n\nBye'`
+- Google (`tools` + `toolConfig.functionCallingConfig.mode = "NONE"`): `'Sys.\n\nHi'`
