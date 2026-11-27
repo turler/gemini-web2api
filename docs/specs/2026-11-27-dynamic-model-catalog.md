@@ -200,3 +200,21 @@ def generate_stream(..., route: Route | None = None)
 - Cookie rotation (`RotateCookies`) or writing cookies anywhere (forbidden in this project).
 - Changing the account pool, failover counts, timeouts, or the single-account code path.
 - Deploy / restart on wiink-1 (Nyx does it after acceptance, with the owner's OK).
+
+## Clarifications recorded during run g2a-models
+
+- Frozen interface additions: `CatalogError(RuntimeError)` with `session_rejected = False` and
+  `CatalogSessionError(CatalogError)` with `session_rejected = True` (non-zero record[5][0],
+  HTTP 401/403, redirect to accounts.google.com). The server marks an account invalid on a
+  catalog failure only when `session_rejected` is true (ADR-001).
+- `CatalogModel.aliases` is an ordered, de-duplicated tuple that excludes the canonical name
+  (Go keeps a sorted set including it); resolution is unchanged because canonical name and id
+  are matched first (ADR-101).
+- `default_model`: `DEFAULT_CONFIG` keeps `gemini-3.6-flash` for static/single-account mode;
+  dynamic mode uses `gemini-auto` unless `default_model` is set explicitly in the config file
+  (ADR-003).
+- A missing model on the leased account releases the lease without penalty and does not use
+  the `max_failover` budget; skips are bounded by the number of accounts (ADR-002).
+- `MultiAccountRuntime(...)` constructed directly without `catalogs` stays in static mode;
+  `MultiAccountRuntime.from_config` enables dynamic mode by default. The first catalog refresh
+  runs at the start of the refresh thread (no change to `__main__.py`).
