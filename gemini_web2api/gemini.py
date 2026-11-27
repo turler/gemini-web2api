@@ -132,7 +132,27 @@ def _account_prefix(session=None) -> str:
     return f"/u/{auth_user}"
 
 
-def _build_headers(session=None) -> dict:
+def _build_route_headers(route, gen_id: str, request_id: str) -> dict:
+    field = int(route.model.capacity_field)
+    off = field - 12
+    jspb = [None] * (17 + off)
+    jspb[0] = 1
+    jspb[4] = route.model.model_id
+    jspb[7] = 0
+    jspb[8] = [4, 5, 6, 8]
+    jspb[field - 1] = route.model.capacity
+    jspb[14 + off] = route.model.number
+    jspb[15 + off] = route.thinking
+    jspb[16 + off] = gen_id
+    return {
+        "x-goog-ext-525001261-jspb": json.dumps(jspb, separators=(",", ":")),
+        "x-goog-ext-525005358-jspb": json.dumps([request_id, 1], separators=(",", ":")),
+        "x-goog-ext-73010989-jspb": "[0]",
+        "x-goog-ext-73010990-jspb": "[0,0,0]",
+    }
+
+
+def _build_headers(session=None, *, route=None, request_id=None) -> dict:
     account_prefix = _account_prefix(session)
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -154,6 +174,12 @@ def _build_headers(session=None) -> dict:
         headers["Cookie"] = cookie_str
     if sapisid:
         headers["Authorization"] = make_sapisidhash(sapisid)
+    if route is not None:
+        gen_id = getattr(session, "gen_id", None)
+        if not gen_id:
+            raise ValueError("route requires a session with gen_id")
+        req_id = request_id or str(uuid.uuid4()).upper()
+        headers.update(_build_route_headers(route, gen_id, req_id))
     return headers
 
 
@@ -175,6 +201,8 @@ def _build_payload(
     extra_fields: dict = None,
     *,
     session=None,
+    route=None,
+    request_id=None,
 ) -> str:
     inner = [None] * 102
     if file_refs:
@@ -188,19 +216,24 @@ def _build_payload(
     inner[7] = 1
     inner[10] = 1
     inner[11] = 0
-    inner[17] = [[think_mode]]
+    if route is None:
+        inner[17] = [[think_mode]]
     inner[18] = 0
     inner[27] = 1
     inner[30] = [4]
     _apply_chat_persistence_flags(inner)
     inner[53] = 0
-    inner[59] = str(uuid.uuid4())
+    inner[59] = (request_id or str(uuid.uuid4()).upper()) if route is not None else str(uuid.uuid4())
     inner[61] = []
     inner[68] = 1
-    inner[79] = model_id
-    if extra_fields:
-        for k, v in extra_fields.items():
-            inner[k] = v
+    if route is not None:
+        inner[79] = route.model.number
+        inner[80] = route.thinking
+    else:
+        inner[79] = model_id
+        if extra_fields:
+            for k, v in extra_fields.items():
+                inner[k] = v
     outer = [None, json.dumps(inner)]
     params = {"f.req": json.dumps(outer)}
     xsrf = session.xsrf if session is not None else CONFIG.get("xsrf_token")
@@ -276,13 +309,18 @@ def generate(
     *,
     session=None,
     on_set_cookie=None,
+    route=None,
 ) -> str:
     """Non-streaming generation with retry."""
-    body = _build_payload(
-        prompt, model_id, think_mode, file_refs, extra_fields, session=session
-    ).encode()
     url = _get_url(session)
-    headers = _build_headers(session)
+    if route is None:
+        body = _build_payload(
+            prompt, model_id, think_mode, file_refs, extra_fields, session=session
+        ).encode()
+        headers = _build_headers(session)
+    else:
+        body = None
+        headers = None
     ctx = _get_ssl_ctx()
     proxy = CONFIG.get("proxy")
 
@@ -290,6 +328,19 @@ def generate(
     last_cause = None
     attempts = max(1, int(CONFIG["retry_attempts"]))
     for attempt in range(attempts):
+        if route is not None:
+            request_id = str(uuid.uuid4()).upper()
+            body = _build_payload(
+                prompt,
+                model_id,
+                think_mode,
+                file_refs,
+                extra_fields,
+                session=session,
+                route=route,
+                request_id=request_id,
+            ).encode()
+            headers = _build_headers(session, route=route, request_id=request_id)
         try:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             if proxy:
@@ -334,27 +385,37 @@ def generate_stream(
     *,
     session=None,
     on_set_cookie=None,
+    route=None,
 ):
     """Streaming generation via httpx with retry on connection failure."""
     if not HAS_HTTPX:
+        kwargs = {
+            "session": session,
+            "on_set_cookie": on_set_cookie,
+        }
+        if route is not None:
+            kwargs["route"] = route
         text = generate(
             prompt,
             model_id,
             think_mode,
             file_refs,
             extra_fields,
-            session=session,
-            on_set_cookie=on_set_cookie,
+            **kwargs,
         )
         if text:
             yield text
         return
 
-    body = _build_payload(
-        prompt, model_id, think_mode, file_refs, extra_fields, session=session
-    )
     url = _get_url(session)
-    headers = _build_headers(session)
+    if route is None:
+        body = _build_payload(
+            prompt, model_id, think_mode, file_refs, extra_fields, session=session
+        )
+        headers = _build_headers(session)
+    else:
+        body = None
+        headers = None
     client = _get_httpx_client()
 
     last_err = None
@@ -363,6 +424,19 @@ def generate_stream(
     attempts = max(1, int(CONFIG["retry_attempts"]))
     httpx_status_err = (httpx.HTTPStatusError,) if httpx is not None else ()
     for attempt in range(attempts):
+        if route is not None:
+            request_id = str(uuid.uuid4()).upper()
+            body = _build_payload(
+                prompt,
+                model_id,
+                think_mode,
+                file_refs,
+                extra_fields,
+                session=session,
+                route=route,
+                request_id=request_id,
+            )
+            headers = _build_headers(session, route=route, request_id=request_id)
         try:
             with client.stream("POST", url, content=body, headers=headers) as resp:
                 _check_final_url(str(resp.url))
