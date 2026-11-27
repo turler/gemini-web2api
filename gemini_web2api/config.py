@@ -23,6 +23,7 @@ DEFAULT_CONFIG = {
     "accounts": None,
     "cookie_source": "file",
     "cdp_url": "http://127.0.0.1:19222",
+    "forbidden_accounts": [],
     "account_max_concurrency": 2,
     "account_cooldown_sec": 60,
     "cookie_refresh_sec": 300,
@@ -61,7 +62,7 @@ def validate_multi_account_config(
             f"invalid cookie_source: {cookie_source!r} (expected 'file' or 'cdp')"
         )
 
-    parsed = parse_accounts(accounts_spec)
+    parsed = parse_accounts(accounts_spec, forbidden=cfg.get("forbidden_accounts"))
 
     ignored = []
     if cfg.get("auth_user") not in (None, ""):

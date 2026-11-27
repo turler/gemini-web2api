@@ -17,5 +17,8 @@
     "demo-b@gmail.com:2",
     "demo-c@gmail.com:6",
     "demo-d@gmail.com:8"
+  ],
+  "forbidden_accounts": [
+    "never-use@gmail.com"
   ]
 }

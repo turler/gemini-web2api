@@ -197,6 +197,7 @@ See [`deploy/config.multi.example.json`](deploy/config.multi.example.json) for a
 | Key | Default | Description |
 |-----|---------|-------------|
 | `accounts` | `null` | Enables multi-account mode when set. Accepts `"a@gmail.com:4,b@gmail.com:2"`, a list of `"email:u"` strings, or a list of `{"email": "...", "u": 4}` objects. |
+| `forbidden_accounts` | `[]` | Emails that must never be used in the pool (case-insensitive). Startup fails if one appears in `accounts`; pinning one gives `400`. Keep real addresses here, in your private config, not in the repo. |
 | `cookie_source` | `"file"` | `"cdp"` (read cookies live from Brave CDP) or `"file"` (shared cookie file). |
 | `cdp_url` | `"http://127.0.0.1:19222"` | Brave CDP HTTP endpoint used to discover the browser WebSocket (`<cdp_url>/json/version`). |
 | `account_max_concurrency` | `2` | Maximum concurrent in-flight requests leased per account. |

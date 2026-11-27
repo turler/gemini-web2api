@@ -34,8 +34,9 @@ class FakeClock:
 
 
 class ParseAccountsTests(unittest.TestCase):
-    def test_forbidden_emails_contains_owner_primary(self):
-        self.assertIn("blocked-demo@gmail.com", FORBIDDEN_EMAILS)
+    def test_builtin_forbidden_emails_is_empty_frozenset(self):
+        # Real addresses live in config ("forbidden_accounts"), never in the repo.
+        self.assertEqual(FORBIDDEN_EMAILS, frozenset())
         self.assertIsInstance(FORBIDDEN_EMAILS, frozenset)
 
     def test_no_account_available_is_exception(self):
@@ -93,9 +94,11 @@ class ParseAccountsTests(unittest.TestCase):
 
     def test_rejects_forbidden_email_case_insensitive(self):
         with self.assertRaisesRegex(ValueError, "blocked-demo@gmail.com"):
-            parse_accounts("Blocked-Demo@gmail.com:0,a@gmail.com:1")
+            parse_accounts("Blocked-Demo@gmail.com:0,a@gmail.com:1",
+                           forbidden=["blocked-demo@gmail.com"])
         with self.assertRaisesRegex(ValueError, "blocked-demo@gmail.com"):
-            parse_accounts([{"email": " BLOCKED-DEMO@GMAIL.COM ", "u": 3}])
+            parse_accounts([{"email": " BLOCKED-DEMO@GMAIL.COM ", "u": 3}],
+                           forbidden=["blocked-demo@gmail.com"])
 
     def test_rejects_duplicate_email_and_duplicate_u_index(self):
         with self.assertRaisesRegex(ValueError, "a@gmail.com"):
@@ -682,3 +685,20 @@ class AccountPoolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConfiguredForbiddenTests(unittest.TestCase):
+    def test_extra_forbidden_from_argument_is_rejected_case_insensitive(self):
+        with self.assertRaisesRegex(ValueError, "never-use@gmail.com"):
+            parse_accounts(
+                "ok@gmail.com:1, Never-Use@gmail.com:2",
+                forbidden=[" NEVER-USE@gmail.com "],
+            )
+
+    def test_without_argument_only_builtin_list_applies(self):
+        got = parse_accounts("never-use@gmail.com:2")
+        self.assertEqual(got, [Account("never-use@gmail.com", 2)])
+
+    def test_bad_forbidden_argument_is_value_error(self):
+        with self.assertRaises(ValueError):
+            parse_accounts("a@gmail.com:1", forbidden="not-a-list")

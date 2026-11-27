@@ -12,7 +12,9 @@ import time
 from typing import Any, Callable, Iterable
 
 
-FORBIDDEN_EMAILS: frozenset[str] = frozenset({"blocked-demo@gmail.com"})
+# Built-in deny list. Empty on purpose: real addresses belong in the config key
+# "forbidden_accounts", not in a public repo.
+FORBIDDEN_EMAILS: frozenset[str] = frozenset()
 
 _VALID_FAIL_KINDS: frozenset[str] = frozenset({"rate", "auth", "upstream"})
 
@@ -84,12 +86,12 @@ def _parse_account_item(item: Any) -> Account:
     raise ValueError(f"invalid account item: {item!r}")
 
 
-def parse_accounts(spec: Any) -> list[Account]:
+def parse_accounts(spec: Any, forbidden: Iterable[str] | None = None) -> list[Account]:
     """Parse "a@x:4,b@y:2" or list of "a@x:4" / {"email": ..., "u": ...}.
 
     Preserves order. Raises ValueError (naming the bad item) on invalid input,
     negative/non-int u_index, duplicate email or u_index, empty spec, or
-    any email in FORBIDDEN_EMAILS.
+    any email in FORBIDDEN_EMAILS or the `forbidden` argument.
     """
     if isinstance(spec, str):
         if not spec.strip():
@@ -102,13 +104,23 @@ def parse_accounts(spec: Any) -> list[Account]:
     else:
         raise ValueError(f"invalid accounts spec: {spec!r}")
 
+    if forbidden is None:
+        extra_forbidden: frozenset[str] = frozenset()
+    elif isinstance(forbidden, (list, tuple, set, frozenset)):
+        extra_forbidden = frozenset(
+            str(e).strip().lower() for e in forbidden if str(e).strip()
+        )
+    else:
+        raise ValueError(f"invalid forbidden list: {forbidden!r}")
+    denied = FORBIDDEN_EMAILS | extra_forbidden
+
     accounts: list[Account] = []
     seen_emails: set[str] = set()
     seen_u: set[int] = set()
 
     for raw in raw_items:
         acct = _parse_account_item(raw)
-        if acct.email in FORBIDDEN_EMAILS:
+        if acct.email in denied:
             raise ValueError(f"forbidden account email: {acct.email}")
         if acct.email in seen_emails:
             raise ValueError(f"duplicate account email: {acct.email}")

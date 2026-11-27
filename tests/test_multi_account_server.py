@@ -851,6 +851,7 @@ class MainStartupTests(unittest.TestCase):
             "port": 0,
             "cookie_source": "cdp",
             "accounts": ["blocked-demo@gmail.com:0"],
+            "forbidden_accounts": ["blocked-demo@gmail.com"],
         })
         stderr_buf = io.StringIO()
         with mock.patch.object(sys, "argv", ["gemini_web2api", "--config", cfg_path]), \

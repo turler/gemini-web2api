@@ -589,6 +589,7 @@ class MultiAccountConfigTests(unittest.TestCase):
         forbidden = dict(
             DEFAULT_CONFIG,
             accounts="blocked-demo@gmail.com:0",
+            forbidden_accounts=["blocked-demo@gmail.com"],
             cookie_source="cdp",
         )
         with self.assertRaises(ValueError):
@@ -961,3 +962,18 @@ class MultimodalSessionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ForbiddenAccountsConfigTests(unittest.TestCase):
+    def test_forbidden_accounts_key_blocks_listed_email(self):
+        cfg = dict(
+            DEFAULT_CONFIG,
+            accounts=["a@gmail.com:1", "never-use@gmail.com:2"],
+            forbidden_accounts=["Never-Use@gmail.com"],
+            cookie_source="cdp",
+        )
+        with self.assertRaisesRegex(ValueError, "never-use@gmail.com"):
+            validate_multi_account_config(cfg)
+
+    def test_default_config_has_empty_forbidden_accounts(self):
+        self.assertEqual(DEFAULT_CONFIG["forbidden_accounts"], [])

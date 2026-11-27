@@ -34,7 +34,7 @@ against it before S1 merges; the names are fixed here).
 ## Interfaces (fixed names)
 ```python
 # accounts.py (S1)
-FORBIDDEN_EMAILS = frozenset({"blocked-demo@gmail.com"})
+FORBIDDEN_EMAILS = frozenset()   # built-in list is empty; real values come from config "forbidden_accounts"
 @dataclass(frozen=True)
 class Account:            # email lower-cased/stripped; u_index >= 0
     email: str
@@ -180,7 +180,7 @@ class EmailMismatch(AuthError): ...
   acquire timeout 120 s, failover at most 1 extra account. None of these were measured; Gemini Web's
   per-account limits are NOT established.
 - Port 18630 (flow2api 18620, muse2api 18610), bind 0.0.0.0 (tailnet reachable, api key required).
-- Accounts come from config; only `blocked-demo@gmail.com` is forbidden in code (unlike flow2api,
+- Accounts come from config; the deny list is the config key `forbidden_accounts` (default `[]`), nothing is hard-coded (unlike flow2api,
   where the whole allow-list is code and an account swap needs a code edit).
 - `temporary_chats` true in the deploy example so the four accounts' Gemini history stays clean.
 
