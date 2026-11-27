@@ -1,6 +1,6 @@
 # Dynamic Model Catalog Implementation Plan (`g2a-models`)
 
-> **Status:** Skeleton committed — Phase S1, Phase S2, Phase 3 (Integration), and AC Traceability Matrix follow in incremental commits.
+> **Status:** Ready for parallel dispatch (Wave 1: Phase S1 `s1-catalog` || Phase S2 `s2-server`; Wave 2: Phase 3 Integration).
 
 **Goal:** In multi-account mode, dynamically discover each Google account's real Gemini Web model catalog via RPC `otAQ7b`, route `StreamGenerate` requests using the account's discovered model ID, model number, capacity header layout, thinking level, and per-session generation UUID, expose discovered canonical names on `/v1/models`, `/v1beta/models`, and `/`, and reject unknown/legacy hard-coded model names with HTTP `400` (no legacy alias map, zero silent fallback). Single-account mode and `model_catalog: "static"` remain 100% backward-compatible.
 
@@ -582,5 +582,105 @@ Every Go reference test intent required by the master spec maps 1-to-1 to a Pyth
      -> ALL tests PASS (existing 97 + all new S2 tests).
 
 ---
-<!-- PHASE_3_PLACEHOLDER -->
-<!-- AC_MATRIX_PLACEHOLDER -->
+## Phase 3 — Integration (Lead, Wave 2 After S1 + S2 Merge)
+
+- **Branch:** Lead integration / `main` after merging `swarm/g2a-models/s1-catalog` and `swarm/g2a-models/s2-server`.
+- **Goal:** Remove the temporary stub and import fallback, prove real `catalog.py` + `session.py` + `gemini.py` + `server.py` work together end-to-end against `tests/fixtures/otAQ7b_answer.txt`, and verify AC-9 and AC-10 (3 consecutive gate passes).
+
+---
+
+### Task 3.1: Remove Temporary `_catalog_stub.py` and Import Fallback
+
+- **Phase:** Phase 3 (Integration)
+- **Depends on:** Phase S1 (`s1-catalog` merged), Phase S2 (`s2-server` merged)
+- **Difficulty:** Easy
+- **ACs:** AC-10
+- **Files:**
+  - Delete: `gemini_web2api/_catalog_stub.py`
+  - Modify: `gemini_web2api/server.py`
+  - Modify (if needed): `tests/test_dynamic_models_server.py` (ensure imports come from `gemini_web2api.catalog`, never `_catalog_stub`)
+- **TDD Steps:**
+  1. Delete `gemini_web2api/_catalog_stub.py` (`git rm gemini_web2api/_catalog_stub.py`).
+  2. In `gemini_web2api/server.py`, replace the `try: from .catalog import ... except ImportError: from ._catalog_stub import ...` block with a direct `from .catalog import (...)`.
+  3. Confirm zero remaining references: `git grep -n "_catalog_stub"` returns no matches.
+  4. Run gate:
+     ```bash
+     env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
+     ```
+     -> ALL tests PASS against real `gemini_web2api/catalog.py`.
+
+---
+
+### Task 3.2: Add Real End-to-End Integration Tests (Catalog + Session + Gemini Routing + Server)
+
+- **Phase:** Phase 3 (Integration)
+- **Depends on:** 3.1
+- **Difficulty:** Medium
+- **ACs:** AC-1, AC-4, AC-5, AC-6, AC-10
+- **Files:**
+  - Modify: `tests/test_dynamic_models_server.py` (append `DynamicCatalogRealIntegrationTests`)
+  - Read-only: `tests/fixtures/otAQ7b_answer.txt`
+- **Interfaces:**
+  - Wires REAL `AccountSession` (with fake `http_get` returning HTML with `"FdrFJe"`, `"SNlM0e"`, `"cfb2h"`, and patched `_GMAIL_RE` for `@example.com`) + REAL `AccountCatalogs(http_post=...)` returning `tests/fixtures/otAQ7b_answer.txt` + REAL `MultiAccountRuntime` + REAL `ThreadedServer` + REAL `gemini.generate` (intercepting only `gemini_web2api.gemini.urllib.request.urlopen`). No mocks on `catalog`, `resolve`, or `gemini._build_headers` / `_build_payload`.
+- **TDD Steps:**
+  1. Add `DynamicCatalogRealIntegrationTests` to `tests/test_dynamic_models_server.py` with:
+     - `test_real_catalog_session_gemini_server_end_to_end_routing_and_headers`:
+       - Calls `rt.refresh_once()`, verifies `GET /v1/models` returns the exact 4 pinned canonical names.
+       - Sends `POST /v1/chat/completions` with `{"model": "gemini-4-hydrogen", "reasoning_effort": "high", "messages": [{"role": "user", "content": "ping"}]}`: asserts captured `urlopen` request carries header `x-goog-ext-525001261-jspb` with id `"56fdd199312815e2"`, capacity `2` at `[11]`, number `1` at `[14]`, thinking `2` at `[15]`, and `sess.info().gen_id` at `[16]`; `x-goog-ext-525005358-jspb[0] == inner[59]`; `inner[79] == 1`; `inner[80] == 2`; HTTP `200` response body has `"model": "gemini-everyday-help"` and header `X-Gemini-Account: acct-a@example.com`.
+       - Sends `POST /v1/chat/completions` with `{"model": "gemini-3.6-flash", "messages": [{"role": "user", "content": "ping"}]}`: asserts HTTP `400` and `0` upstream `urlopen` calls.
+     - `test_real_catalog_per_account_subset_failover_and_pinned_400`:
+       - Account A (`acct-a@example.com`) receives a real `otAQ7b` answer containing 3 models (Auto, Hydrogen, Neon — Carbon omitted); Account B (`acct-b@example.com`) receives the full 4-model fixture.
+       - Unpinned `POST /v1/chat/completions` for `"gemini-carbon"` lands on Account B with captured upstream `525001261` carrying Carbon id `"95a4c0abcba24364"` and number `8`, while Account A remains `status == "ok"` with `last_error is None`.
+       - Pinned `POST /v1/chat/completions` for `"gemini-carbon"` with `"account": "acct-a@example.com"` returns HTTP `400` with `0` upstream `urlopen` calls.
+  2. Run:
+     ```bash
+     env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_dynamic_models_server
+     ```
+     -> PASS.
+
+---
+
+### Task 3.3: Public-Repo Hygiene Check (AC-9) and 3x Gate Verification (AC-10)
+
+- **Phase:** Phase 3 (Integration)
+- **Depends on:** 3.2
+- **Difficulty:** Easy
+- **ACs:** AC-9, AC-10
+- **Files:** Read-only verification on `main`.
+- **Verification Commands:**
+  1. Verify zero `_catalog_stub` remnants:
+     ```bash
+     ! git grep -n "_catalog_stub"
+     ```
+  2. Verify zero new `@gmail.com` addresses introduced since `b8806c2`:
+     ```bash
+     ! git diff b8806c2..HEAD -- ':!docs/superpowers/plans/*' | grep -E '^\+.*[A-Za-z0-9._%+-]+@gmail\.com'
+     ```
+  3. Verify no cookie / `SNlM0e` / token secrets in committed files:
+     ```bash
+     ! git diff b8806c2..HEAD | grep -E '^\+.*(__Secure-1PSID=[A-Za-z0-9._-]{20,}|SNlM0e":"[A-Za-z0-9._-]{20,})'
+     ```
+  4. Run the full test gate 3 times consecutively on `main`:
+     ```bash
+     for i in 1 2 3; do
+       env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests || exit 1
+     done
+     ```
+     -> All 3 runs exit `0` with `OK`.
+
+---
+
+## Acceptance Criteria Traceability Matrix (AC-1..AC-10)
+
+| AC | Requirement Summary | Phase / Task(s) | Exact Test Name(s) / Verification |
+|---|---|---|---|
+| **AC-1** | `parse_catalog(fixture)` -> 4 models (`8c46e95b1a07cecc`, `56fdd199312815e2`, `e6fa609c3fa255c0`, `95a4c0abcba24364`), numbers 6/1/3/8, capacity 2 field 12, pinned canonical names & alias tuples | Phase S1: S1.2; Phase 3: 3.2 | `tests/test_catalog.py::test_parse_catalog_fixture_pinned`, `tests/test_dynamic_models_server.py::test_real_catalog_session_gemini_server_end_to_end_routing_and_headers` |
+| **AC-2** | Every Go test intent in S1 has a passing Python test; status 1040 and `record[5]` code raise with messages free of session values | Phase S1: S1.1, S1.2, S1.3 | `tests/test_catalog.py`: all 15 mapped tests (`test_uses_account_model_identity`, `test_reads_account_capacity`, `test_handles_alternate_rpc_fields`, `test_rejects_unavailable_sessions`, `test_rejects_missing_or_malformed_discovery`, `test_rejects_invalid_model_numbers`, `test_reports_skipped_entries`, `test_resolve_never_falls_back_from_pro`, `test_explains_auto_only_accounts`, `test_rejects_ambiguous_aliases`, `test_prefers_canonical_names_over_display_aliases`, `test_does_not_invent_legacy_aliases`, `test_fetch_sends_authenticated_rpc`, `test_reports_failures_without_session_values`, `test_without_models_is_unavailable`, `test_default_http_post_enforces_8mib_cap_and_redacts_errors`) |
+| **AC-3** | `resolve("gemini-neon")`, `resolve("e6fa609c3fa255c0")`, `resolve("gemini-deeper-analysis")` -> Neon; `resolve("gemini-3.1-pro", fixture)` raises; empty list -> `unavailable=True` | Phase S1: S1.2 | `tests/test_catalog.py::test_resolve_fixture_neon_aliases_and_id`, `test_does_not_invent_legacy_aliases`, `test_without_models_is_unavailable` |
+| **AC-4** | With `route`, header `525001261` matches Neon/low 17-item layout, `525005358[0] == inner[59]`, `inner[79]=3`, `inner[80]=1`; field-13 has 18 items; retries carry distinct request UUIDs; without `route` byte-identical golden | Phase S1: S1.1, S1.4; Phase 3: 3.2 | `tests/test_routing.py::test_session_info_defaults_keep_existing_constructors_compatible`, `test_account_session_extracts_optional_sid_and_reuses_gen_id_across_refreshes`, `test_route_none_payload_and_headers_golden`, `test_route_field12_headers_and_payload`, `test_route_field13_header_has_18_items`, `test_generate_retry_uses_fresh_request_uuid_per_attempt`, `test_generate_stream_httpx_retry_uses_fresh_request_uuid_and_fallback_forwards_route` |
+| **AC-5** | `/v1/models` lists exactly 4 canonical names; `gemini-9-ultra` & all 8 legacy names -> 400 + 0 upstream calls on chat/responses/Google; `gemini-4-hydrogen` -> `56fdd199312815e2`; no `model` -> `gemini-auto`; `reasoning_effort` (`high`->2, `xhigh`->2, `bogus`->400) & Google `thinkingBudget` | Phase S2: S2.1, S2.2, S2.3; Phase 3: 3.2 | `tests/test_dynamic_models_server.py::test_config_defaults_and_validation_for_model_catalog_and_ttl`, `test_dynamic_default_model_defaults_to_gemini_auto_and_honors_explicit_override`, `test_dynamic_model_listings_v1_v1beta_and_root`, `test_unknown_and_all_eight_legacy_models_return_400_with_zero_upstream_calls_across_all_endpoints`, `test_alias_routes_to_discovered_model_and_returns_canonical_name_and_default_auto`, `test_reasoning_effort_and_google_thinking_budget_mapping_and_invalid_400`, `test_real_catalog_session_gemini_server_end_to_end_routing_and_headers` |
+| **AC-6** | Account A lacks Carbon, B has it: unpinned Carbon lands on B without penalizing A; pinned to A -> 400 | Phase S2: S2.3; Phase 3: 3.2 | `tests/test_dynamic_models_server.py::test_account_missing_model_fails_over_without_penalty_and_pinned_returns_400`, `test_real_catalog_per_account_subset_failover_and_pinned_400` |
+| **AC-7** | Catalog refresh failure keeps last good list, logs without secrets, leaves account `ok` (unless session rejected); empty union -> 503 | Phase S1: S1.3; Phase S2: S2.2, S2.3 | `tests/test_catalog.py::test_account_catalogs_cache_ttl_failure_keeps_last_good_union_snapshot`, `tests/test_dynamic_models_server.py::test_accounts_endpoint_includes_catalog_fields_and_no_secrets`, `test_refresh_once_failure_keeps_last_good_leaves_ok_unless_session_rejected`, `test_refresh_once_logs_warning_when_configured_default_model_missing_from_union`, `test_empty_catalog_union_returns_503_on_chat_responses_and_google` |
+| **AC-8** | `model_catalog: "static"` and single-account mode keep today's behavior (existing tests unchanged & green) | Phase S2: S2.1, S2.2, S2.3 | `tests/test_dynamic_models_server.py::test_static_mode_and_single_account_mode_preserve_legacy_behavior` + all 97 existing tests unchanged (`tests/test_accounts.py`, `test_cookiesrc.py`, `test_session.py`, `test_modular_sync.py`, `test_multi_account_server.py`) |
+| **AC-9** | `README.md` "Available Models" + `deploy/config.multi.example.json` updated; zero new `@gmail.com`; zero cookies/`SNlM0e`/tokens in committed files | Phase S2: S2.4; Phase 3: 3.3 | `tests/test_dynamic_models_server.py::test_deploy_multi_example_and_readme_document_dynamic_catalog` + Task 3.3 `git diff` grep checks |
+| **AC-10** | Gate passes 3x on `main` after merge; S1 and S2 ran in parallel in separate worktrees | Phase S1, Phase S2, Phase 3: 3.1, 3.3 | Task 3.3 3x gate loop (`env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests`) |
