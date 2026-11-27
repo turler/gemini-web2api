@@ -181,3 +181,10 @@ one allowed name), NONE → "none", else "auto". Google output: `functionCall {n
 - JSON mode / `response_format` (Go `openai_json_mode.go`), Claude API, canvas/music/video.
 - Changes to the account pool, catalog, routing, timeouts.
 - Deploy / restart on wiink-1 (Nyx does it after acceptance, with the owner's OK).
+
+## Clarifications (run g2a-toolbridge)
+
+- C1: S2 ran in parallel with S1 against a temporary stub `gemini_web2api/tool_bridge.py` with the frozen signatures; when merging `main` after S1, S1's real module replaced the stub (no stub remains).
+- C2: Retry pinning: attempt 1 goes through the normal pooled lease/failover; the account (and dynamic route) that served attempt 1 is pinned for attempts 2-3. Upstream errors during any attempt keep today's pool/failover handling and are not counted as bridge attempts.
+- C3: Image uploads are cached per account across bridge attempts (uploaded once, reused on retries).
+- C4: The root `gemini_web2api.py` single-file script is out of scope and unchanged.
