@@ -920,5 +920,23 @@ class GoogleToolBridgeServerTests(_ServerTestBase):
         self.assertEqual(seen, ["You are helpful.\n\nHi\n\n[Assistant]: Hello!\n\nBye"])
 
 
+class ReadmeDocumentationTests(unittest.TestCase):
+    """AC-11: README Tool Calling section documents the bridge, retries, 502, and history."""
+
+    def test_readme_documents_tool_bridge(self):
+        readme_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "README.md")
+        with open(readme_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("## Tool Calling", content)
+        section = content.split("## Tool Calling", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("```json", section)
+        self.assertIn("third-person", section.lower())
+        self.assertIn("3 attempts", section)
+        self.assertIn("same account", section.lower())
+        self.assertIn("502", section)
+        self.assertIn("[Call Tool:", section)
+        self.assertIn("[Tool Result for ID", section)
+
+
 if __name__ == "__main__":
     unittest.main()
