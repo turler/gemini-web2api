@@ -21,6 +21,17 @@ from .gemini import (
 )
 from .session import AccountSession, EmailMismatch
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
+from .tool_bridge import (
+    InvalidToolCall,
+    build_prompt,
+    forced_tool_name,
+    google_tools,
+    normalize_tools,
+    render_google_history,
+    render_history,
+    run_bridge,
+    tool_choice_mode,
+)
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
 
@@ -34,6 +45,10 @@ from .catalog import (
 )
 
 _STREAM_DONE = object()
+
+
+class _PooledResponseSent(Exception):
+    """Internal sentinel raised when an upstream HTTP error response was already sent."""
 
 
 class MultiAccountRuntime:
@@ -659,6 +674,114 @@ class GeminiHandler(BaseHTTPRequestHandler):
             extra_headers=extra,
         )
 
+    def _run_tool_bridge(
+        self,
+        *,
+        rt,
+        pin,
+        is_dynamic,
+        requested_model,
+        thinking,
+        model_name,
+        model_id,
+        think_mode,
+        extra_fields,
+        prompt,
+        images,
+        tools,
+        mode,
+        forced,
+        google_error: bool = False,
+    ):
+        chosen_account: str | None = None
+        resolved_model = model_name
+        cached_file_refs: dict[str | None, list | None] = {}
+
+        def _get_file_refs(key, session=None):
+            if key not in cached_file_refs:
+                cached_file_refs[key] = _upload_images(images, session=session)
+            return cached_file_refs[key]
+
+        def generate_once(cur_prompt: str) -> str:
+            nonlocal chosen_account, resolved_model
+            if rt is not None:
+                attempt_pin = chosen_account if chosen_account is not None else pin
+                if is_dynamic:
+                    def _run(sinfo, on_set_cookie, route):
+                        file_refs = _get_file_refs(sinfo.account.email, session=sinfo)
+                        return generate(
+                            cur_prompt,
+                            route.model.number,
+                            route.thinking,
+                            file_refs,
+                            None,
+                            session=sinfo,
+                            on_set_cookie=on_set_cookie,
+                            route=route,
+                        )
+
+                    pooled = self._execute_pooled(
+                        attempt_pin,
+                        _run,
+                        requested_model=requested_model,
+                        thinking=thinking,
+                    )
+                    if pooled is None:
+                        raise _PooledResponseSent()
+                    text, email, canonical_name = pooled
+                    chosen_account = email
+                    resolved_model = canonical_name
+                    return text
+
+                def _run(sinfo, on_set_cookie):
+                    file_refs = _get_file_refs(sinfo.account.email, session=sinfo)
+                    return generate(
+                        cur_prompt,
+                        model_id,
+                        think_mode,
+                        file_refs,
+                        extra_fields,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                    )
+
+                pooled = self._execute_pooled(attempt_pin, _run)
+                if pooled is None:
+                    raise _PooledResponseSent()
+                text, email = pooled
+                chosen_account = email
+                return text
+
+            try:
+                file_refs = _get_file_refs(None, session=None)
+                return generate(cur_prompt, model_id, think_mode, file_refs, extra_fields)
+            except Exception as e:
+                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                raise _PooledResponseSent()
+
+        try:
+            calls, content = run_bridge(generate_once, prompt, tools, mode, forced)
+        except _PooledResponseSent:
+            return None
+        except InvalidToolCall as e:
+            extra = {"X-Gemini-Account": chosen_account} if chosen_account else None
+            if google_error:
+                self.send_json(
+                    {"error": {"code": 502, "message": str(e), "status": "UNAVAILABLE"}},
+                    502,
+                    extra_headers=extra,
+                )
+            else:
+                self.send_json(
+                    {"error": {"message": str(e), "type": "api_error"}},
+                    502,
+                    extra_headers=extra,
+                )
+            return None
+
+        extra_headers = {"X-Gemini-Account": chosen_account} if chosen_account else None
+        return calls, content, resolved_model, extra_headers
+
     def _parse_body(self, body: bytes) -> dict:
         try:
             return json.loads(body)
@@ -856,19 +979,116 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": {"message": err}}, 400)
                 return
 
-        tools = req.get("tools")
-        tool_choice = req.get("tool_choice", "auto")
-        prompt, images = messages_to_prompt(req.get("messages", []), tools, tool_choice)
-        if not prompt.strip():
-            self.send_json({"error": {"message": "empty prompt"}}, 400)
-            return
+        norm_tools = normalize_tools(req.get("tools"))
+        mode = tool_choice_mode(req.get("tool_choice", "auto"))
+        forced = forced_tool_name(req.get("tool_choice", "auto"))
+        use_bridge = bool(norm_tools) and mode != "none"
 
         stream = req.get("stream", False)
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         extra_headers = None
 
+        if use_bridge:
+            history, images = render_history(req.get("messages", []))
+            if not history.strip():
+                self.send_json({"error": {"message": "empty prompt"}}, 400)
+                return
+            prompt = build_prompt(norm_tools, mode, forced, history)
+            res = self._run_tool_bridge(
+                rt=rt,
+                pin=pin,
+                is_dynamic=is_dynamic,
+                requested_model=requested_model,
+                thinking=thinking,
+                model_name=model_name,
+                model_id=model_id,
+                think_mode=think_mode,
+                extra_fields=extra_fields,
+                prompt=prompt,
+                images=images,
+                tools=norm_tools,
+                mode=mode,
+                forced=forced,
+                google_error=False,
+            )
+            if res is None:
+                return
+            tool_calls, text, model_name, extra_headers = res
+
+            msg = {"role": "assistant", "content": text or None}
+            if tool_calls:
+                msg["tool_calls"] = tool_calls
+            finish = "tool_calls" if tool_calls else "stop"
+
+            if stream:
+                self._start_sse(extra_headers=extra_headers)
+                if tool_calls:
+                    for idx, tc in enumerate(tool_calls):
+                        delta = {
+                            "tool_calls": [
+                                {
+                                    "index": idx,
+                                    "id": tc["id"],
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc["function"]["name"],
+                                        "arguments": tc["function"]["arguments"],
+                                    },
+                                }
+                            ]
+                        }
+                        if idx == 0:
+                            delta["role"] = "assistant"
+                        chunk = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": int(time.time()),
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                    end = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(end, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                else:
+                    chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": text or ""},
+                            "finish_reason": "stop",
+                        }],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+            else:
+                self.send_json({
+                    "id": cid, "object": "chat.completion", "created": int(time.time()),
+                    "model": model_name,
+                    "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
+                              "total_tokens": (len(prompt)+len(text or ""))//4},
+                }, extra_headers=extra_headers)
+            return
+
+        prompt, images = messages_to_prompt(req.get("messages", []))
+        if not prompt.strip():
+            self.send_json({"error": {"message": "empty prompt"}}, 400)
+            return
+
         if rt is not None:
-            if stream and (not tools or tool_choice == "none"):
+            if stream:
                 if is_dynamic:
                     def _make_chat_stream(sinfo, on_set_cookie, route):
                         file_refs = _upload_images(images, session=sinfo)
@@ -1016,7 +1236,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
                 return
 
-            if stream and (not tools or tool_choice == "none"):
+            if stream:
                 try:
                     self._start_sse()
                     first_chunk = {
@@ -1054,29 +1274,14 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
                 return
 
-        tool_calls = None
-        if tools and text and tool_choice != "none":
-            text, tool_calls = parse_tool_calls(text)
         msg = {"role": "assistant", "content": text or None}
-        if tool_calls:
-            msg["tool_calls"] = tool_calls
-        finish = "tool_calls" if tool_calls else "stop"
-
-        if stream:
-            self._start_sse(extra_headers=extra_headers)
-            chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                     "model": model_name, "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
-            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
-        else:
-            self.send_json({
-                "id": cid, "object": "chat.completion", "created": int(time.time()),
-                "model": model_name,
-                "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
-                          "total_tokens": (len(prompt)+len(text or ""))//4},
-            }, extra_headers=extra_headers)
+        self.send_json({
+            "id": cid, "object": "chat.completion", "created": int(time.time()),
+            "model": model_name,
+            "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
+                      "total_tokens": (len(prompt)+len(text or ""))//4},
+        }, extra_headers=extra_headers)
 
     # ─── /v1/responses (Codex CLI) ───────────────────────────────────────────
 
