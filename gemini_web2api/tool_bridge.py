@@ -16,6 +16,8 @@ _AUTOLINK_RE = re.compile(
 )
 _CODE_FENCE_OPEN_RE = re.compile(r"^```(?:json|JSON)?[ \t]*\r?\n?")
 _TOOL_CALLS_KEY_RE = re.compile(r'"tool_calls"\s*:')
+_OUTER_TOOL_CALLS_OBJ_RE = re.compile(r'\{\s*"tool_calls"\s*:')
+_BRIDGE_KEYS = frozenset(("tool_calls", "content"))
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
@@ -409,7 +411,9 @@ def _extract_content_string(value) -> str:
     return str(value)
 
 
-def _decode_bridge_payload(candidate: str) -> tuple[dict | None, str]:
+def _decode_bridge_payload(
+    candidate: str, *, strict_keys: bool = False
+) -> tuple[dict | None, str]:
     last_err = ""
     candidates = [candidate]
     repaired = _escape_json_string_control_chars(candidate)
@@ -422,7 +426,10 @@ def _decode_bridge_payload(candidate: str) -> tuple[dict | None, str]:
         except json.JSONDecodeError as exc:
             last_err = str(exc)
             continue
+        last_err = ""
         if not isinstance(data, dict):
+            continue
+        if strict_keys and not set(data.keys()).issubset(_BRIDGE_KEYS):
             continue
         if "tool_calls" in data:
             if isinstance(data["tool_calls"], list):
@@ -495,18 +502,31 @@ def parse_reply(text: str, tools: list[dict], forced: str) -> tuple[list[dict], 
     cleaned = _strip_code_fence(text)
 
     payload, err_detail = _decode_bridge_payload(cleaned)
+    has_tool_calls_key = bool(_TOOL_CALLS_KEY_RE.search(cleaned))
     if payload is None:
-        pos = cleaned.find("{")
-        while pos >= 0 and payload is None:
-            obj = _extract_first_json_object(cleaned[pos:])
-            if obj:
-                payload, obj_err = _decode_bridge_payload(obj)
-                if payload is None and obj_err and not err_detail:
-                    err_detail = obj_err
-            pos = cleaned.find("{", pos + 1)
+        if has_tool_calls_key:
+            match = _OUTER_TOOL_CALLS_OBJ_RE.search(cleaned)
+            if match is not None:
+                obj = _extract_first_json_object(cleaned[match.start() :])
+                if obj:
+                    payload, obj_err = _decode_bridge_payload(obj, strict_keys=True)
+                    if payload is None and obj_err and not err_detail:
+                        err_detail = obj_err
+        else:
+            pos = cleaned.find("{")
+            while pos >= 0 and payload is None:
+                obj = _extract_first_json_object(cleaned[pos:])
+                if obj:
+                    payload, obj_err = _decode_bridge_payload(obj, strict_keys=True)
+                    if payload is None and obj_err and not err_detail:
+                        err_detail = obj_err
+                    if payload is None and not obj_err:
+                        pos = cleaned.find("{", pos + len(obj))
+                        continue
+                pos = cleaned.find("{", pos + 1)
 
     if payload is None:
-        if _TOOL_CALLS_KEY_RE.search(cleaned):
+        if has_tool_calls_key:
             detail = err_detail or "invalid JSON syntax"
             raise ValueError(f"the tool call is not valid JSON ({detail})")
         return [], text.strip()

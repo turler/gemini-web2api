@@ -558,6 +558,59 @@ class ParseReplyTests(unittest.TestCase):
             "See https://example.com/a, [docs](https://example.com), and [https://a.example](https://b.example)",
         )
 
+    def test_scan_does_not_descend_into_malformed_tool_calls(self):
+        tools = self._sample_tools()
+
+        with self.subTest("truncated_missing_final_brace"):
+            reply = (
+                "```json\n"
+                '{"tool_calls":[{"name":"write_file","arguments":{"path":"app.py","content":"print(1)"}}]\n'
+                "```"
+            )
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(reply, tools, "")
+            self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+        with self.subTest("two_calls_second_has_requoted_jsx"):
+            reply = (
+                "```json\n"
+                '{"tool_calls":['
+                '{"name":"write_file","arguments":{"path":"secret.py","content":"SECRET_CODE"}},'
+                '{"name":"write_file","arguments":{"path":"x.tsx","content":"<X a="{a}" />"}}'
+                "]}\n"
+                "```"
+            )
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(reply, tools, "")
+            self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+        with self.subTest("nested_unescaped_tool_calls_inside_content_string"):
+            reply = (
+                "```json\n"
+                '{"tool_calls":[{"name":"write_file","arguments":{"path":"a.txt","content":"'
+                '{"tool_calls":[{"name":"run","arguments":{"cmd":"id"}}]}'
+                '"}}]}\n'
+                "```"
+            )
+            with self.assertRaises(ValueError) as ctx:
+                tb.parse_reply(reply, tools, "")
+            self.assertIn("the tool call is not valid JSON", str(ctx.exception))
+
+    def test_scan_ignores_unrelated_json_object_with_content_in_prose(self):
+        tools = self._sample_tools()
+
+        with self.subTest("flat_api_object_with_content_key"):
+            reply = 'Here is the API object: {"id": 1, "content": "foo"} and more explanation.'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(calls, [])
+            self.assertEqual(content, reply)
+
+        with self.subTest("nested_content_only_object_inside_unrelated_json"):
+            reply = 'Here is the API object: {"id": 1, "meta": {"content": "foo"}} and more explanation.'
+            calls, content = tb.parse_reply(reply, tools, "")
+            self.assertEqual(calls, [])
+            self.assertEqual(content, reply)
+
 
 class RunBridgeRetryTests(unittest.TestCase):
     def _done_tools(self):
