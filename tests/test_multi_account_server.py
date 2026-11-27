@@ -516,7 +516,7 @@ class MultiAccountServerTests(unittest.TestCase):
     def test_tool_calling_non_stream_and_stream_in_multi_account_mode(self):
         rt, _clock, _sess_a, _sess_b = self._make_two_account_runtime()
         port = self._start_server(rt)
-        tool_reply = '```tool_call\n{"name": "get_weather", "arguments": {"city": "Hanoi"}}\n```'
+        tool_reply = '```json\n{"tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}]}\n```'
         tools_spec = [
             {
                 "type": "function",
@@ -564,8 +564,9 @@ class MultiAccountServerTests(unittest.TestCase):
                 for line in b2.splitlines()
                 if line.startswith("data: {")
             ]
-            self.assertEqual(chunks[0]["choices"][0]["finish_reason"], "tool_calls")
+            self.assertIsNone(chunks[0]["choices"][0]["finish_reason"])
             self.assertEqual(chunks[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "get_weather")
+            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "tool_calls")
             self.assertTrue(b2.endswith("data: [DONE]\n\n"))
 
     # ─── AC-10 ───────────────────────────────────────────────────────────────

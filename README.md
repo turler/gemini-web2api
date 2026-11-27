@@ -312,6 +312,8 @@ Works with Clash, V2Ray, Shadowsocks, or any HTTP proxy.
 
 ## Tool Calling
 
+Tool calling is supported across `/v1/chat/completions` (non-streaming and `stream: true` tool-call delta chunks), `/v1/responses` (`function_call` / `function_call_output` items), and the Google native `/v1beta/models/{model}:generateContent` / `:streamGenerateContent` endpoints.
+
 ```python
 resp = client.chat.completions.create(
     model="gemini-3.5-flash",
@@ -326,6 +328,18 @@ resp = client.chat.completions.create(
     }]
 )
 ```
+
+### How the Tool Bridge Works
+
+- **Third-person agent framing & fenced JSON**: When `tools` are provided (and `tool_choice` is not `"none"`, or Google `functionCallingConfig.mode` is not `"NONE"`), the gateway wraps the conversation in a third-person software-agent prompt and asks Gemini to reply with a single ```` ```json ```` code fence containing either `{"tool_calls":[...]}` or `{"content":"..."}`, repeating the output rule after the conversation.
+- **Lenient parsing & validation**: The parser unwraps Gemini auto-linked URLs (`[url](url)`), strips code fences, repairs unescaped control characters and invalid backslash escapes inside JSON strings, validates tool names and forced choices, enforces object arguments, and recursively checks required schema parameters.
+- **Retries & account affinity**: If a reply is malformed, names an unknown/disallowed tool, misses a required argument, or returns plain text when `tool_choice` is `"required"` or forced, the gateway appends a failure explanation to the original prompt and retries up to **3 attempts** on the **same account** and route that served attempt 1. Upstream auth or rate-limit errors still use the account pool's normal failover.
+- **HTTP `502` error semantics**: If all 3 attempts fail to produce a usable tool call, the gateway returns HTTP `502` instead of fabricating arguments or leaking raw JSON as assistant text:
+  - OpenAI (`/v1/chat/completions`, `/v1/responses`): `{"error":{"message":"gemini did not return a valid tool call after 3 attempts: <reason>","type":"api_error"}}`
+  - Google (`/v1beta`): `{"error":{"code":502,"message":"gemini did not return a valid tool call after 3 attempts: <reason>","status":"UNAVAILABLE"}}`
+  - In multi-account mode, the `X-Gemini-Account` response header identifies the account used.
+- **Conversation history format**: Earlier assistant calls are rendered as `[Call Tool: <name> with ID <id> and Input: <arguments>]` (Google: `[Call Tool: <name> with Input: <args>]`) and tool results as `[Tool Result for ID <id>]: <content>` (Google: `[Tool Result for <name>]: <response>`).
+- **Non-tool pass-through**: Requests without `tools` (or with `tool_choice: "none"` / Google `mode: "NONE"`) bypass the tool bridge completely.
 
 ## Image Input
 
