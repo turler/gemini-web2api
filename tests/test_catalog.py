@@ -1,8 +1,10 @@
 """Tests for Gemini Web dynamic model catalog discovery, parsing, resolution, and cache."""
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -270,6 +272,53 @@ class CatalogParseAndResolveTests(unittest.TestCase):
             parse_catalog(_make_rpc_body(None, rpc_kind="er", record_error=[16, secret_marker]))
         self.assertTrue(ctx_er.exception.session_rejected)
         self.assertNotIn(secret_marker, str(ctx_er.exception))
+
+    def test_parse_catalog_status14_invalid_types_do_not_interpolate(self):
+        entry = _make_entry("8c46e95b1a07cecc", category="Auto", display="Auto", number=6)
+        # Valid int != 1000 formats status code
+        with self.assertRaises(CatalogError) as ctx_int:
+            parse_catalog(_make_rpc_body([entry], status_code=1040))
+        self.assertEqual(str(ctx_int.exception), "account cannot select models (status=1040)")
+        self.assertFalse(ctx_int.exception.session_rejected)
+
+        # Non-int or bool values must NOT be interpolated raw
+        invalid_values = [
+            True,
+            False,
+            "SECRET_STATUS_TOKEN",
+            ["SECRET_LIST_VAL"],
+            {"secret": "SECRET_DICT_VAL"},
+            1000.0,
+        ]
+        for bad_val in invalid_values:
+            with self.subTest(status14=bad_val):
+                with self.assertRaises(CatalogError) as ctx:
+                    parse_catalog(_make_rpc_body([entry], status_code=bad_val))
+                self.assertEqual(str(ctx.exception), "account cannot select models (invalid status)")
+                self.assertFalse(ctx.exception.session_rejected)
+                self.assertNotIn("SECRET", str(ctx.exception))
+
+    def test_canonical_name_fallback_and_slugged_collision_suffix(self):
+        entries = [
+            # Display has no slug chars -> falls back to _slug(category)
+            _make_entry("1111aaaa2222bbbb", category="Neon", display="!!!", number=3),
+            # Both display and category have no slug chars -> falls back to _slug(model_id)
+            _make_entry("ID/1234_ABCD", category="???", display="***", number=4),
+            # Colliding canonical base with non-alnum model_ids -> suffix uses _slug(model_id)[:8]
+            _make_entry("AA/BB 11223344", category="Pro", display="Pro", number=5),
+            _make_entry("CC/DD 55667788", category="Pro", display="Pro", number=6),
+        ]
+        models, skipped = parse_catalog(_make_rpc_body(entries))
+        self.assertEqual(skipped, [])
+        self.assertEqual(
+            [m.name for m in models],
+            [
+                "gemini-neon",
+                "gemini-id-1234-abcd",
+                "gemini-pro-aa-bb-11",
+                "gemini-pro-cc-dd-55",
+            ],
+        )
 
     def test_rejects_missing_or_malformed_discovery(self):
         bad_bodies = [
@@ -679,6 +728,335 @@ class CatalogFetchAndCacheTests(unittest.TestCase):
 
         # Unknown account returns empty list
         self.assertEqual(catalogs.models("missing@example.com"), [])
+
+    def test_default_http_post_closes_http_error(self):
+        sinfo = _make_session_info()
+
+        # Regular HTTP 500 HTTPError -> closed in finally
+        fp_500 = io.BytesIO(b"upstream error")
+        err_500 = urllib.error.HTTPError(
+            "https://gemini.google.com/u/4/_/BardChatUi/data/batchexecute",
+            500,
+            "Internal Server Error",
+            hdrs={},
+            fp=fp_500,
+        )
+        with mock.patch("gemini_web2api.catalog.urllib.request.urlopen", side_effect=err_500):
+            with self.assertRaises(CatalogError) as ctx_500:
+                fetch_catalog(sinfo)
+        self.assertFalse(ctx_500.exception.session_rejected)
+        self.assertTrue(fp_500.closed)
+
+        # Redirected HTTPError to accounts.google.com -> closed in finally
+        fp_redir = io.BytesIO(b"signin")
+        err_redir = urllib.error.HTTPError(
+            "https://accounts.google.com/v3/signin?continue=secret",
+            403,
+            "Forbidden",
+            hdrs={},
+            fp=fp_redir,
+        )
+        with mock.patch("gemini_web2api.catalog.urllib.request.urlopen", side_effect=err_redir):
+            with self.assertRaises(CatalogSessionError) as ctx_redir:
+                fetch_catalog(sinfo)
+        self.assertTrue(ctx_redir.exception.session_rejected)
+        self.assertTrue(fp_redir.closed)
+
+    def test_account_catalogs_retry_backoff_and_coalescing(self):
+        now = [100.0]
+
+        def clock() -> float:
+            return now[0]
+
+        body_ok = _make_rpc_body(
+            [_make_entry("8c46e95b1a07cecc", category="Auto", display="Auto", number=6)],
+            tiers=[8],
+        )
+        sinfo = _make_session_info(email="acct-a@example.com", u_index=4)
+
+        # Case 1: initial discovery fails (fetched_at is None) -> backoff limits models() POSTs
+        post_count = [0]
+
+        def always_fail(_url, _h, _b):
+            post_count[0] += 1
+            return 500, "err"
+
+        catalogs = AccountCatalogs(
+            http_post=always_fail, clock=clock, ttl_sec=60.0, retry_backoff_sec=45.0
+        )
+        with self.assertRaises(CatalogError):
+            catalogs.refresh("acct-a@example.com", sinfo)
+        self.assertEqual(post_count[0], 1)
+
+        # Repeated models() calls within retry_backoff_sec make 0 additional POSTs
+        now[0] = 110.0
+        self.assertEqual(catalogs.models("acct-a@example.com"), [])
+        now[0] = 144.9
+        self.assertEqual(catalogs.models("acct-a@example.com"), [])
+        self.assertEqual(post_count[0], 1)
+
+        # Once retry_backoff_sec elapses, models() triggers 1 POST, then backs off again
+        now[0] = 145.0
+        self.assertEqual(catalogs.models("acct-a@example.com"), [])
+        self.assertEqual(post_count[0], 2)
+        now[0] = 160.0
+        self.assertEqual(catalogs.models("acct-a@example.com"), [])
+        self.assertEqual(post_count[0], 2)
+
+        # Explicit refresh() always fetches even within backoff
+        with self.assertRaises(CatalogError):
+            catalogs.refresh("acct-a@example.com", sinfo)
+        self.assertEqual(post_count[0], 3)
+
+        # Case 2: stale refresh fails after prior success -> 1 POST within backoff, 2nd after
+        now[0] = 200.0
+        fail_mode = [False]
+        stale_posts = [0]
+
+        def toggle_post(_url, _h, _b):
+            stale_posts[0] += 1
+            if fail_mode[0]:
+                return 500, "err"
+            return 200, body_ok
+
+        catalogs2 = AccountCatalogs(
+            http_post=toggle_post, clock=clock, ttl_sec=30.0, retry_backoff_sec=60.0
+        )
+        catalogs2.refresh("acct-a@example.com", sinfo)
+        self.assertEqual(stale_posts[0], 1)
+
+        # Advance past TTL (30s < retry_backoff_sec 60s): prior attempt succeeded so it refreshes!
+        now[0] = 235.0
+        fail_mode[0] = True
+        self.assertEqual([m.name for m in catalogs2.models("acct-a@example.com")], ["gemini-auto"])
+        self.assertEqual(stale_posts[0], 2)
+
+        # Repeated models() within 60s backoff -> no new POST
+        now[0] = 250.0
+        self.assertEqual([m.name for m in catalogs2.models("acct-a@example.com")], ["gemini-auto"])
+        now[0] = 294.9
+        self.assertEqual([m.name for m in catalogs2.models("acct-a@example.com")], ["gemini-auto"])
+        self.assertEqual(stale_posts[0], 2)
+
+        # After 60s backoff -> 2nd POST
+        now[0] = 295.0
+        self.assertEqual([m.name for m in catalogs2.models("acct-a@example.com")], ["gemini-auto"])
+        self.assertEqual(stale_posts[0], 3)
+
+        # Case 3: in-flight coalescing — concurrent models() does not wait or trigger a 2nd POST
+        now[0] = 400.0
+        entered = threading.Event()
+        release = threading.Event()
+        coalesce_posts = [0]
+
+        def blocking_post(_url, _h, _b):
+            coalesce_posts[0] += 1
+            if coalesce_posts[0] == 2:
+                entered.set()
+                release.wait(timeout=5.0)
+            return 200, body_ok
+
+        catalogs3 = AccountCatalogs(
+            http_post=blocking_post, clock=clock, ttl_sec=30.0, retry_backoff_sec=60.0
+        )
+        catalogs3.refresh("acct-a@example.com", sinfo)
+        self.assertEqual(coalesce_posts[0], 1)
+
+        now[0] = 440.0
+        t1_result: list[list[CatalogModel]] = []
+
+        def worker():
+            t1_result.append(catalogs3.models("acct-a@example.com"))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        self.assertTrue(entered.wait(timeout=5.0))
+
+        # Concurrent caller returns cached list immediately without waiting or issuing another POST
+        concurrent_res = catalogs3.models("acct-a@example.com")
+        self.assertEqual([m.name for m in concurrent_res], ["gemini-auto"])
+        self.assertEqual(coalesce_posts[0], 2)
+
+        release.set()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual([m.name for m in t1_result[0]], ["gemini-auto"])
+        self.assertEqual(coalesce_posts[0], 2)
+
+    def test_account_catalogs_models_refresh_does_not_clobber_newer_sinfo_or_results(self):
+        email = "acct-a@example.com"
+        old_sinfo = _make_session_info(email=email, u_index=4, bl="bl_old_1", xsrf="XSRF_OLD")
+        newer_sinfo = _make_session_info(email=email, u_index=4, bl="bl_new_2", xsrf="XSRF_NEW")
+
+        body_initial = _make_rpc_body(
+            [_make_entry("1111111111111111", category="Auto", display="Auto", number=6)],
+            tiers=[8],
+        )
+        body_stale = _make_rpc_body(
+            [_make_entry("2222222222222222", category="Stale", display="Stale Model", number=1)],
+            tiers=[8],
+        )
+        body_newer = _make_rpc_body(
+            [_make_entry("3333333333333333", category="Neon", display="Newer Model", number=3)],
+            tiers=[8],
+        )
+
+        # Subtest A: newer refresh succeeds while models() fetch with old_sinfo is in flight
+        with self.subTest("newer_refresh_succeeds_during_stale_models_refresh"):
+            now = [100.0]
+            raced = [False]
+            catalogs_box: list[AccountCatalogs] = []
+
+            def race_post(url, _h, _b):
+                if "bl=bl_old_1" in url and now[0] >= 200.0 and not raced[0]:
+                    raced[0] = True
+                    # Simulate concurrent explicit refresh with newer_sinfo completing first
+                    now[0] = 205.0
+                    catalogs_box[0].refresh(email, newer_sinfo)
+                    # Now the stale models() fetch returns stale models
+                    return 200, body_stale
+                if "bl=bl_new_2" in url:
+                    return 200, body_newer
+                return 200, body_initial
+
+            catalogs = AccountCatalogs(
+                http_post=race_post, clock=lambda: now[0], ttl_sec=60.0
+            )
+            catalogs_box.append(catalogs)
+
+            catalogs.refresh(email, old_sinfo)
+            now[0] = 200.0
+            result = catalogs.models(email)
+
+            self.assertTrue(raced[0])
+            self.assertEqual([m.name for m in result], ["gemini-newer-model"])
+            self.assertIs(catalogs._entries[email].sinfo, newer_sinfo)
+            self.assertIsNone(catalogs.snapshot()[email]["last_error"])
+            self.assertEqual(
+                [m.name for m in catalogs.models(email)],
+                ["gemini-newer-model"],
+            )
+
+        # Subtest B: newer refresh FAILS while models() fetch with old_sinfo returns 200 OK
+        with self.subTest("newer_refresh_fails_during_stale_models_success"):
+            now = [100.0]
+            raced = [False]
+            catalogs_box = []
+
+            def race_post_fail_new(url, _h, _b):
+                if "bl=bl_old_1" in url and now[0] >= 200.0 and not raced[0]:
+                    raced[0] = True
+                    now[0] = 205.0
+                    try:
+                        catalogs_box[0].refresh(email, newer_sinfo)
+                    except CatalogError:
+                        pass
+                    return 200, body_stale
+                if "bl=bl_new_2" in url:
+                    return 500, "err"
+                return 200, body_initial
+
+            catalogs = AccountCatalogs(
+                http_post=race_post_fail_new, clock=lambda: now[0], ttl_sec=60.0
+            )
+            catalogs_box.append(catalogs)
+
+            catalogs.refresh(email, old_sinfo)
+            now[0] = 200.0
+            result = catalogs.models(email)
+
+            self.assertTrue(raced[0])
+            self.assertIs(catalogs._entries[email].sinfo, newer_sinfo)
+            self.assertEqual([m.name for m in result], ["gemini-auto"])
+            snap = catalogs.snapshot()[email]
+            self.assertIsNotNone(snap["last_error"])
+            self.assertIn("500", snap["last_error"])
+
+        # Subtest C: newer refresh succeeds while models() fetch with old_sinfo FAILS
+        with self.subTest("newer_refresh_succeeds_during_stale_models_failure"):
+            now = [100.0]
+            raced = [False]
+            catalogs_box = []
+
+            def race_post_fail_old(url, _h, _b):
+                if "bl=bl_old_1" in url and now[0] >= 200.0 and not raced[0]:
+                    raced[0] = True
+                    now[0] = 205.0
+                    catalogs_box[0].refresh(email, newer_sinfo)
+                    return 500, "stale error"
+                if "bl=bl_new_2" in url:
+                    return 200, body_newer
+                return 200, body_initial
+
+            catalogs = AccountCatalogs(
+                http_post=race_post_fail_old, clock=lambda: now[0], ttl_sec=60.0
+            )
+            catalogs_box.append(catalogs)
+
+            catalogs.refresh(email, old_sinfo)
+            now[0] = 200.0
+            result = catalogs.models(email)
+
+            self.assertTrue(raced[0])
+            self.assertIs(catalogs._entries[email].sinfo, newer_sinfo)
+            self.assertEqual([m.name for m in result], ["gemini-newer-model"])
+            self.assertIsNone(catalogs.snapshot()[email]["last_error"])
+
+    def test_account_catalogs_logs_bounded_skipped_notes(self):
+        email = "acct-a@example.com"
+        sinfo = _make_session_info(
+            email=email,
+            cookie_header="SID=SUPER_SECRET_COOKIE",
+            xsrf="SUPER_SECRET_XSRF",
+            sapisid="SUPER_SECRET_SAP",
+        )
+
+        # Single skipped entry -> singular "entry"
+        body_one = _make_rpc_body(
+            [
+                _make_entry("8c46e95b1a07cecc", category="Auto", display="Auto", number=6),
+                "bad-entry",
+            ],
+            tiers=[8],
+        )
+        catalogs_one = AccountCatalogs(http_post=lambda _u, _h, _b: (200, body_one))
+        with mock.patch("gemini_web2api.gemini.log") as mock_log:
+            catalogs_one.refresh(email, sinfo)
+        mock_log.assert_called_once()
+        msg_one = mock_log.call_args[0][0]
+        self.assertTrue(msg_one.startswith(f"catalog {email}: skipped 1 entry: "))
+        self.assertIn("malformed entry", msg_one)
+        self.assertLessEqual(len(msg_one), 300)
+
+        # Many skipped entries -> plural "entries" and bounded to 300 chars total, no secrets
+        many_entries: list = [
+            _make_entry("8c46e95b1a07cecc", category="Auto", display="Auto", number=6)
+        ]
+        for i in range(25):
+            many_entries.append(
+                _make_entry(f"badmodelid{i:06d}", category="Cat", display="Disp", number=-1)
+            )
+        body_many = _make_rpc_body(many_entries, tiers=[8])
+        catalogs_many = AccountCatalogs(http_post=lambda _u, _h, _b: (200, body_many))
+        with mock.patch("gemini_web2api.gemini.log") as mock_log:
+            catalogs_many.refresh(email, sinfo)
+        mock_log.assert_called_once()
+        msg_many = mock_log.call_args[0][0]
+        self.assertTrue(msg_many.startswith(f"catalog {email}: skipped 25 entries: "))
+        self.assertLessEqual(len(msg_many), 300)
+        self.assertTrue(msg_many.endswith("..."))
+        for secret in ("SUPER_SECRET_COOKIE", "SUPER_SECRET_XSRF", "SUPER_SECRET_SAP"):
+            self.assertNotIn(secret, msg_many)
+
+        # Clean catalog with 0 skipped entries -> no log call
+        body_clean = _make_rpc_body(
+            [_make_entry("8c46e95b1a07cecc", category="Auto", display="Auto", number=6)],
+            tiers=[8],
+        )
+        catalogs_clean = AccountCatalogs(http_post=lambda _u, _h, _b: (200, body_clean))
+        with mock.patch("gemini_web2api.gemini.log") as mock_log:
+            catalogs_clean.refresh(email, sinfo)
+        mock_log.assert_not_called()
 
 
 if __name__ == "__main__":
