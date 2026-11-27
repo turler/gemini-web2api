@@ -190,6 +190,8 @@ To spread chat, Responses API, Google native, and tool-calling traffic across mu
 
 See [`deploy/config.multi.example.json`](deploy/config.multi.example.json) for a ready-to-use multi-account configuration and [`deploy/README.md`](deploy/README.md) for the systemd `--user` deployment checklist.
 
+> **Note:** In both single-account and multi-account modes, HTTP `401`/`403`/`429` and `BardErrorInfo` responses are no longer retried by the internal retry loop; they are raised immediately as typed errors (`UpstreamAuthError` / `UpstreamRateLimited`) so the pool can handle refresh and failover.
+
 ### Multi-account configuration keys
 
 | Key | Default | Description |

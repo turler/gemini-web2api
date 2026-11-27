@@ -206,6 +206,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         self.send_json(
             {"error": {"code": "no_account_available", "message": f"pinned account unavailable: {state}"}},
             503,
+            extra_headers={"X-Gemini-Account": email},
         )
 
     def _execute_pooled(self, pin: str | None, action):
@@ -213,6 +214,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         excluded: set[str] = set()
         attempts = 1 if pin else 1 + rt.max_failover
         last_err: Exception | None = None
+        last_email: str | None = None
 
         for _ in range(attempts):
             try:
@@ -221,11 +223,17 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": {"code": "invalid_request", "message": str(e)}}, 400)
                 return None
             except NoAccountAvailable as e:
-                self.send_json({"error": {"code": "no_account_available", "message": str(e)}}, 503)
+                extra = {"X-Gemini-Account": last_email} if last_email else None
+                self.send_json(
+                    {"error": {"code": "no_account_available", "message": str(e)}},
+                    503,
+                    extra_headers=extra,
+                )
                 return None
 
             with lease_cm as lease:
                 email = lease.account.email
+                last_email = email
                 sess = rt.sessions[email]
                 try:
                     sinfo = sess.info()
@@ -262,7 +270,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         continue
                     except Exception as e2:
                         lease.fail("upstream", str(e2))
-                        self.send_json({"error": {"message": f"upstream error: {e2}"}}, 502)
+                        self.send_json(
+                            {"error": {"message": f"upstream error: {e2}"}},
+                            502,
+                            extra_headers={"X-Gemini-Account": email},
+                        )
                         return None
                 except UpstreamRateLimited as e:
                     lease.fail("rate", str(e))
@@ -274,10 +286,19 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     continue
                 except Exception as e:
                     lease.fail("upstream", str(e))
-                    self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                    self.send_json(
+                        {"error": {"message": f"upstream error: {e}"}},
+                        502,
+                        extra_headers={"X-Gemini-Account": email},
+                    )
                     return None
 
-        self.send_json({"error": {"message": f"upstream error: {last_err}"}}, 502)
+        extra = {"X-Gemini-Account": last_email} if last_email else None
+        self.send_json(
+            {"error": {"message": f"upstream error: {last_err}"}},
+            502,
+            extra_headers=extra,
+        )
         return None
 
     def _stream_pooled(self, pin: str | None, make_stream, emit_stream):
@@ -285,6 +306,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         excluded: set[str] = set()
         attempts = 1 if pin else 1 + rt.max_failover
         last_err: Exception | None = None
+        last_email: str | None = None
 
         for _ in range(attempts):
             try:
@@ -293,11 +315,17 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": {"code": "invalid_request", "message": str(e)}}, 400)
                 return
             except NoAccountAvailable as e:
-                self.send_json({"error": {"code": "no_account_available", "message": str(e)}}, 503)
+                extra = {"X-Gemini-Account": last_email} if last_email else None
+                self.send_json(
+                    {"error": {"code": "no_account_available", "message": str(e)}},
+                    503,
+                    extra_headers=extra,
+                )
                 return
 
             with lease_cm as lease:
                 email = lease.account.email
+                last_email = email
                 sess = rt.sessions[email]
 
                 def _prime(force: bool = False):
@@ -337,7 +365,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         continue
                     except Exception as e2:
                         lease.fail("upstream", str(e2))
-                        self.send_json({"error": {"message": f"upstream error: {e2}"}}, 502)
+                        self.send_json(
+                            {"error": {"message": f"upstream error: {e2}"}},
+                            502,
+                            extra_headers={"X-Gemini-Account": email},
+                        )
                         return
                 except UpstreamRateLimited as e:
                     lease.fail("rate", str(e))
@@ -349,7 +381,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     continue
                 except Exception as e:
                     lease.fail("upstream", str(e))
-                    self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                    self.send_json(
+                        {"error": {"message": f"upstream error: {e}"}},
+                        502,
+                        extra_headers={"X-Gemini-Account": email},
+                    )
                     return
 
                 try:
@@ -368,7 +404,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     log(f"Stream error: {e}")
                 return
 
-        self.send_json({"error": {"message": f"upstream error: {last_err}"}}, 502)
+        extra = {"X-Gemini-Account": last_email} if last_email else None
+        self.send_json(
+            {"error": {"message": f"upstream error: {last_err}"}},
+            502,
+            extra_headers=extra,
+        )
 
     def _parse_body(self, body: bytes) -> dict:
         try:

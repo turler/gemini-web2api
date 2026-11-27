@@ -265,6 +265,66 @@ class AccountSessionTests(unittest.TestCase):
         self.assertNotIn(FAKE_PSID, combined)
         self.assertNotIn(FAKE_SAPISID, combined)
 
+    def test_bootstrap_failure_drops_cached_session(self):
+        # Subcase 1: EmailMismatch clears cached session so later info() re-fetches
+        clock = FakeClock(100.0)
+        cookie_src = FakeCookieSource(f"__Secure-1PSID={FAKE_PSID}; SAPISID={FAKE_SAPISID}")
+        mode = "ok"
+        http_calls = 0
+
+        def fake_http_get(url: str, _headers: dict[str, str]):
+            nonlocal http_calls
+            http_calls += 1
+            if mode == "ok":
+                return 200, url, _valid_html("alice@gmail.com", xsrf="OLD_AT", bl="OLD_BL"), []
+            if mode == "mismatch":
+                return 200, url, _valid_html("other@gmail.com", xsrf="BAD_AT", bl="BAD_BL"), []
+            if mode == "auth_fail":
+                return 401, url, "unauthorized", []
+            return 200, url, _valid_html("alice@gmail.com", xsrf="NEW_AT", bl="NEW_BL"), []
+
+        acc = SimpleNamespace(email="alice@gmail.com", u_index=4)
+        session = AccountSession(
+            acc, cookie_src, http_get=fake_http_get, clock=clock, max_age_sec=300.0
+        )
+
+        info1 = session.info()
+        self.assertEqual(info1.xsrf, "OLD_AT")
+        self.assertEqual(http_calls, 1)
+
+        # Still within max_age_sec, forced refresh hits EmailMismatch -> cache must be dropped.
+        clock.now = 150.0
+        mode = "mismatch"
+        with self.assertRaises(EmailMismatch):
+            session.info(force=True)
+        self.assertEqual(http_calls, 2)
+
+        # Later non-forced info() within max_age_sec must NOT return stale info1.
+        clock.now = 160.0
+        with self.assertRaises(EmailMismatch):
+            session.info()
+        self.assertEqual(http_calls, 3)
+
+        # Recover with fresh tokens, then trigger AuthError on forced refresh.
+        mode = "recovered"
+        info2 = session.info()
+        self.assertEqual(info2.xsrf, "NEW_AT")
+        self.assertEqual(http_calls, 4)
+
+        clock.now = 200.0
+        mode = "auth_fail"
+        with self.assertRaises(AuthError):
+            session.info(force=True)
+        self.assertEqual(http_calls, 5)
+
+        # Subsequent info() within max_age_sec must NOT return stale info2; it must re-fetch.
+        clock.now = 210.0
+        mode = "ok"
+        info3 = session.info()
+        self.assertEqual(info3.xsrf, "OLD_AT")
+        self.assertIsNot(info3, info2)
+        self.assertEqual(http_calls, 6)
+
 
 if __name__ == "__main__":
     unittest.main()

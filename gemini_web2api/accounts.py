@@ -268,6 +268,7 @@ class AccountPool:
             while True:
                 now = self._clock()
                 self._expire_cooldowns_locked(now)
+                next_cooldown_rem: float | None = None
 
                 if pin_norm is not None:
                     slot = self._by_email[pin_norm]
@@ -302,6 +303,13 @@ class AccountPool:
                         raise NoAccountAvailable(
                             f"no account available: {self._format_states_locked(now)}"
                         )
+                    cooldown_rems = [
+                        s.cooldown_until - now
+                        for s in non_excluded
+                        if s.status == "cooldown" and s.cooldown_until > now
+                    ]
+                    if cooldown_rems:
+                        next_cooldown_rem = min(cooldown_rems)
 
                 rem_logical = logical_deadline - now
                 rem_wall = wall_deadline - time.monotonic()
@@ -310,6 +318,8 @@ class AccountPool:
                     raise NoAccountAvailable(
                         f"timed out waiting for account: {self._format_states_locked(now)}"
                     )
+                if next_cooldown_rem is not None:
+                    wait_for = min(wait_for, next_cooldown_rem)
                 self._cond.wait(timeout=wait_for)
 
     def mark_cooldown(
@@ -320,6 +330,10 @@ class AccountPool:
             raise ValueError(f"cooldown seconds must be >= 0, got {seconds!r}")
         with self._cond:
             slot = self._get_slot_locked(email)
+            if slot.status == "invalid":
+                if not slot.last_error:
+                    slot.last_error = reason
+                return
             slot.status = "cooldown"
             slot.cooldown_until = self._clock() + dur
             slot.last_error = reason
