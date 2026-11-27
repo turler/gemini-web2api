@@ -7,6 +7,8 @@
   ],
   "cookie_source": "cdp",
   "cdp_url": "http://127.0.0.1:19222",
+  "model_catalog": "dynamic",
+  "model_catalog_ttl_sec": 900,
   "account_max_concurrency": 2,
   "account_cooldown_sec": 60,
   "cookie_refresh_sec": 300,

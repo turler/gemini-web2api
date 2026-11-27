@@ -1,4 +1,9 @@
-"""Model definitions and mapping from Gemini frontend JS source."""
+"""Legacy static model definitions and mapping from Gemini frontend JS source.
+
+Used in single-account mode and when multi-account mode sets
+``model_catalog: "static"``. In dynamic multi-account mode (the default),
+models are discovered per account via RPC ``otAQ7b`` instead of this table.
+"""
 
 # MODE_CATEGORY enum from 028-6eb337387583.js:
 #   1=FAST, 2=THINKING, 3=PRO, 4=AUTO, 5=FAST_DYNAMIC_THINKING, 6=FLASH_LITE

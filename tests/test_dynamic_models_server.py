@@ -824,6 +824,29 @@ class DynamicCatalogRoutingAndFailoverTests(_DynamicServerTestBase):
             self.assertEqual(json.loads(body_s1)["model"], "gemini-3.6-flash")
             self.assertNotIn("route", static_kwargs[-1])
 
+    def test_deploy_multi_example_and_readme_document_dynamic_catalog(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cfg_path = os.path.join(repo_root, "deploy", "config.multi.example.json")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        self.assertEqual(cfg.get("model_catalog"), "dynamic")
+        self.assertEqual(cfg.get("model_catalog_ttl_sec"), 900)
+
+        readme_path = os.path.join(repo_root, "README.md")
+        with open(readme_path, "r", encoding="utf-8") as f:
+            readme = f.read()
+        for token in (
+            "model_catalog",
+            "model_catalog_ttl_sec",
+            "reasoning_effort",
+            "gemini-auto",
+            '"static"',
+            "thinkingBudget",
+            "catalog_age_sec",
+            "catalog_error",
+        ):
+            self.assertIn(token, readme)
+
 
 if __name__ == "__main__":
     unittest.main()
