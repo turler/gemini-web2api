@@ -389,5 +389,441 @@ class DynamicCatalogEndpointsAndRefreshTests(_DynamicServerTestBase):
         self.assertIn("gemini-3.6-flash", joined)
 
 
+def _fixture_without_carbon() -> str:
+    """Build a valid otAQ7b payload identical to FIXTURE_TEXT but omitting Carbon."""
+    lines = FIXTURE_TEXT.splitlines()
+    frame = json.loads(lines[3])
+    status = json.loads(frame[0][2])
+    status[15] = [entry for entry in status[15] if entry[0] != "95a4c0abcba24364"]
+    frame[0][2] = json.dumps(status)
+    encoded = json.dumps(frame)
+    return f")]}}'\n\n{len(encoded)}\n{encoded}"
+
+
+class DynamicCatalogRoutingAndFailoverTests(_DynamicServerTestBase):
+    def test_unknown_and_all_eight_legacy_models_return_400_with_zero_upstream_calls_across_all_endpoints(self):
+        rt, _clock, _sa, _sb = self._make_dynamic_runtime()
+        port = self._start_server(rt)
+        calls = []
+
+        def fail_if_called(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("upstream must not be called for unsupported model")
+
+        bad_names = ("gemini-9-ultra",) + LEGACY_MODELS
+        with mock.patch("gemini_web2api.server.generate", side_effect=fail_if_called), \
+             mock.patch("gemini_web2api.server.generate_stream", side_effect=fail_if_called):
+            for name in bad_names:
+                with self.subTest(endpoint="chat", model=name):
+                    st, _h, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {"model": name, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(st, 400)
+                    for canon in EXPECTED_CANONICAL_NAMES:
+                        self.assertIn(canon, body)
+
+                with self.subTest(endpoint="responses", model=name):
+                    st, _h, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/responses",
+                        {"model": name, "input": "hi"},
+                    )
+                    self.assertEqual(st, 400)
+                    for canon in EXPECTED_CANONICAL_NAMES:
+                        self.assertIn(canon, body)
+
+                with self.subTest(endpoint="google_generate", model=name):
+                    st, _h, body = self._request(
+                        port,
+                        "POST",
+                        f"/v1beta/models/{name}:generateContent",
+                        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+                    )
+                    self.assertEqual(st, 400)
+                    for canon in EXPECTED_CANONICAL_NAMES:
+                        self.assertIn(canon, body)
+
+                with self.subTest(endpoint="google_stream", model=name):
+                    st, _h, body = self._request(
+                        port,
+                        "POST",
+                        f"/v1beta/models/{name}:streamGenerateContent",
+                        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+                    )
+                    self.assertEqual(st, 400)
+                    for canon in EXPECTED_CANONICAL_NAMES:
+                        self.assertIn(canon, body)
+
+        self.assertEqual(calls, [])
+
+    def test_alias_routes_to_discovered_model_and_returns_canonical_name_and_default_auto(self):
+        rt, _clock, _sa, _sb = self._make_dynamic_runtime()
+        port = self._start_server(rt)
+        seen_routes: list[Route] = []
+
+        def fake_generate(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, route=None):
+            seen_routes.append(route)
+            return "pong"
+
+        def fake_stream(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, route=None):
+            seen_routes.append(route)
+            yield "po"
+            yield "ng"
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_generate), \
+             mock.patch("gemini_web2api.server.generate_stream", side_effect=fake_stream):
+            # Alias on non-stream chat
+            st, _h, body = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "ping"}]},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body)["model"], "gemini-everyday-help")
+            self.assertIsInstance(seen_routes[-1], Route)
+            self.assertEqual(seen_routes[-1].model.model_id, "56fdd199312815e2")
+            self.assertEqual(seen_routes[-1].thinking, 1)
+
+            # Alias on streaming chat (SSE)
+            st_s, _hs, body_s = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-4-hydrogen", "stream": True, "messages": [{"role": "user", "content": "ping"}]},
+            )
+            self.assertEqual(st_s, 200)
+            self.assertEqual(seen_routes[-1].model.model_id, "56fdd199312815e2")
+            sse_models = [
+                json.loads(line[6:])["model"]
+                for line in body_s.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+            self.assertTrue(sse_models)
+            self.assertTrue(all(m == "gemini-everyday-help" for m in sse_models))
+
+            # Omitted model -> gemini-auto
+            st_d, _hd, body_d = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "ping"}]},
+            )
+            self.assertEqual(st_d, 200)
+            self.assertEqual(json.loads(body_d)["model"], "gemini-auto")
+            self.assertEqual(seen_routes[-1].model.model_id, "8c46e95b1a07cecc")
+
+            # Legacy @think=0 suffix stripped with one log line and routed to Neon
+            logs: list[str] = []
+            with mock.patch("gemini_web2api.server.log", side_effect=logs.append):
+                st_t, _ht, body_t = self._request(
+                    port,
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": "gemini-neon@think=0", "messages": [{"role": "user", "content": "ping"}]},
+                )
+            self.assertEqual(st_t, 200)
+            self.assertEqual(json.loads(body_t)["model"], "gemini-deeper-analysis")
+            self.assertEqual(seen_routes[-1].model.model_id, "e6fa609c3fa255c0")
+            think_logs = [entry for entry in logs if "@think" in entry]
+            self.assertEqual(len(think_logs), 1)
+
+            # Google endpoint alias -> canonical modelVersion
+            st_g, _hg, body_g = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-neon:generateContent",
+                {"contents": [{"role": "user", "parts": [{"text": "ping"}]}]},
+            )
+            self.assertEqual(st_g, 200)
+            self.assertEqual(json.loads(body_g)["modelVersion"], "gemini-deeper-analysis")
+            self.assertEqual(seen_routes[-1].model.model_id, "e6fa609c3fa255c0")
+
+    def test_reasoning_effort_and_google_thinking_budget_mapping_and_invalid_400(self):
+        rt, _clock, _sa, _sb = self._make_dynamic_runtime()
+        port = self._start_server(rt)
+        seen_routes: list[Route] = []
+
+        def fake_generate(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, route=None):
+            seen_routes.append(route)
+            return "ok"
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_generate):
+            effort_cases = [
+                (None, 1),
+                ("none", 1),
+                ("minimal", 1),
+                ("low", 1),
+                ("medium", 4),
+                ("high", 2),
+                ("xhigh", 2),
+            ]
+            for effort, expected in effort_cases:
+                with self.subTest(endpoint="chat", effort=effort):
+                    payload = {"model": "gemini-neon", "messages": [{"role": "user", "content": "hi"}]}
+                    if effort is not None:
+                        payload["reasoning_effort"] = effort
+                    st, _h, _b = self._request(port, "POST", "/v1/chat/completions", payload)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(seen_routes[-1].thinking, expected)
+
+                with self.subTest(endpoint="responses", effort=effort):
+                    payload = {"model": "gemini-neon", "input": "hi"}
+                    if effort is not None:
+                        payload["reasoning"] = {"effort": effort}
+                    st, _h, _b = self._request(port, "POST", "/v1/responses", payload)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(seen_routes[-1].thinking, expected)
+
+            # Invalid reasoning_effort -> 400 with 0 upstream calls
+            before = len(seen_routes)
+            st_bad_c, _hc, _bc = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-neon", "reasoning_effort": "bogus", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st_bad_c, 400)
+            st_bad_r, _hr, _br = self._request(
+                port,
+                "POST",
+                "/v1/responses",
+                {"model": "gemini-neon", "reasoning_effort": "bogus", "input": "hi"},
+            )
+            self.assertEqual(st_bad_r, 400)
+            self.assertEqual(len(seen_routes), before)
+
+            # Google generationConfig.thinkingConfig.thinkingBudget mapping
+            for budget, expected in ((0, 1), (-1, 1), (8192, 4), (8193, 2)):
+                with self.subTest(endpoint="google", budget=budget):
+                    st, _h, _b = self._request(
+                        port,
+                        "POST",
+                        "/v1beta/models/gemini-neon:generateContent",
+                        {
+                            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                            "generationConfig": {"thinkingConfig": {"thinkingBudget": budget}},
+                        },
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(seen_routes[-1].thinking, expected)
+
+            # Invalid Google thinkingBudget -> 400 with 0 upstream calls
+            before_g = len(seen_routes)
+            for bad_budget in ("bad", True):
+                with self.subTest(bad_budget=bad_budget):
+                    st_bg, _hbg, _bbg = self._request(
+                        port,
+                        "POST",
+                        "/v1beta/models/gemini-neon:generateContent",
+                        {
+                            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                            "generationConfig": {"thinkingConfig": {"thinkingBudget": bad_budget}},
+                        },
+                    )
+                    self.assertEqual(st_bg, 400)
+            self.assertEqual(len(seen_routes), before_g)
+
+    def test_account_missing_model_fails_over_without_penalty_and_pinned_returns_400(self):
+        no_carbon_fixture = _fixture_without_carbon()
+
+        def per_account_post(url, headers, body):
+            if "/u/4/" in url:
+                return 200, no_carbon_fixture
+            return 200, FIXTURE_TEXT
+
+        for max_failover in (0, 1):
+            with self.subTest(max_failover=max_failover):
+                rt, _clock, _sa, _sb = self._make_dynamic_runtime(
+                    http_post=per_account_post,
+                    max_failover=max_failover,
+                )
+                port = self._start_server(rt)
+                seen = []
+
+                def fake_generate(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, route=None):
+                    seen.append((session.account.email, route.model.model_id))
+                    return "carbon-ok"
+
+                def fake_stream(prompt, model_id, think_mode, file_refs, extra_fields, *, session=None, on_set_cookie=None, route=None):
+                    seen.append((session.account.email, route.model.model_id))
+                    yield "carbon-stream"
+
+                with mock.patch("gemini_web2api.server.generate", side_effect=fake_generate), \
+                     mock.patch("gemini_web2api.server.generate_stream", side_effect=fake_stream):
+                    # Unpinned non-stream -> lands on acct-b without penalizing acct-a
+                    st, hdrs, body = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {"model": "gemini-carbon", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(hdrs.get("X-Gemini-Account"), "acct-b@example.com")
+                    self.assertEqual(json.loads(body)["model"], "gemini-code-complex-work")
+                    self.assertEqual(seen[-1], ("acct-b@example.com", "95a4c0abcba24364"))
+
+                    # Unpinned stream=True -> lands on acct-b without penalizing acct-a
+                    st_s, hdrs_s, body_s = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {"model": "gemini-carbon", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(st_s, 200)
+                    self.assertEqual(hdrs_s.get("X-Gemini-Account"), "acct-b@example.com")
+                    self.assertIn("gemini-code-complex-work", body_s)
+                    self.assertEqual(seen[-1], ("acct-b@example.com", "95a4c0abcba24364"))
+
+                    # Account A remained ok with last_error=None
+                    snap = {row["email"]: row for row in rt.pool.snapshot()}
+                    self.assertEqual(snap["acct-a@example.com"]["status"], "ok")
+                    self.assertIsNone(snap["acct-a@example.com"]["last_error"])
+
+                    # Pinned to A -> 400 mentioning "not available on pinned account", 0 upstream calls
+                    before_pin = len(seen)
+                    st_p, _hp, body_p = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {
+                            "model": "gemini-carbon",
+                            "account": "acct-a@example.com",
+                            "messages": [{"role": "user", "content": "hi"}],
+                        },
+                    )
+                    self.assertEqual(st_p, 400)
+                    self.assertIn("not available on pinned account", body_p)
+
+                    st_ps, _hps, body_ps = self._request(
+                        port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {
+                            "model": "gemini-carbon",
+                            "account": "acct-a@example.com",
+                            "stream": True,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        },
+                    )
+                    self.assertEqual(st_ps, 400)
+                    self.assertIn("not available on pinned account", body_ps)
+                    self.assertEqual(len(seen), before_pin)
+
+    def test_empty_catalog_union_returns_503_on_chat_responses_and_google(self):
+        rt, _clock, _sa, _sb = self._make_dynamic_runtime(refresh=False)
+        port = self._start_server(rt)
+        calls = []
+
+        def fail_if_called(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("upstream must not be called when catalog is empty")
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fail_if_called), \
+             mock.patch("gemini_web2api.server.generate_stream", side_effect=fail_if_called):
+            st1, _h1, _b1 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-auto", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st1, 503)
+
+            st2, _h2, _b2 = self._request(
+                port,
+                "POST",
+                "/v1/responses",
+                {"model": "gemini-auto", "input": "hi"},
+            )
+            self.assertEqual(st2, 503)
+
+            st3, _h3, _b3 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-auto:generateContent",
+                {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            )
+            self.assertEqual(st3, 503)
+
+            st4, _h4, _b4 = self._request(
+                port,
+                "POST",
+                "/v1beta/models/gemini-auto:streamGenerateContent",
+                {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            )
+            self.assertEqual(st4, 503)
+
+        self.assertEqual(calls, [])
+
+    def test_static_mode_and_single_account_mode_preserve_legacy_behavior(self):
+        # Static multi-account mode via from_config
+        rt_static = MultiAccountRuntime.from_config({
+            "accounts": ["acct-a@example.com:4"],
+            "model_catalog": "static",
+            "cookie_source": "file",
+        })
+        self.assertFalse(rt_static.is_dynamic)
+        acct_a = Account("acct-a@example.com", 4)
+        rt_static.sessions["acct-a@example.com"] = FakeSession(
+            acct_a, SECRET_COOKIE_A, SECRET_XSRF_A, "bl_A", "SAP_A"
+        )
+        port_static = self._start_server(rt_static)
+
+        st_m, _hm, body_m = self._request(port_static, "GET", "/v1/models")
+        self.assertEqual(st_m, 200)
+        static_ids = [item["id"] for item in json.loads(body_m)["data"]]
+        self.assertIn("gemini-3.6-flash", static_ids)
+        self.assertIn("gemini-3.1-pro", static_ids)
+
+        static_kwargs = []
+
+        def legacy_generate(*args, **kwargs):
+            static_kwargs.append(kwargs)
+            return "legacy-ok"
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=legacy_generate):
+            st_ok, _h, body_ok = self._request(
+                port_static,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-3.6-flash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(json.loads(body_ok)["model"], "gemini-3.6-flash")
+            self.assertNotIn("route", static_kwargs[-1])
+
+            # Unknown model falls back to default in static mode
+            st_fb, _h, body_fb = self._request(
+                port_static,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-9-ultra", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st_fb, 200)
+            self.assertEqual(json.loads(body_fb)["model"], "gemini-3.6-flash")
+            self.assertNotIn("route", static_kwargs[-1])
+
+        # Single-account mode (runtime=None)
+        port_single = self._start_server(None)
+        st_sm, _hsm, body_sm = self._request(port_single, "GET", "/v1/models")
+        self.assertEqual(st_sm, 200)
+        self.assertIn("gemini-3.6-flash", [item["id"] for item in json.loads(body_sm)["data"]])
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=legacy_generate):
+            st_s1, _hs1, body_s1 = self._request(
+                port_single,
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gemini-9-ultra", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(st_s1, 200)
+            self.assertEqual(json.loads(body_s1)["model"], "gemini-3.6-flash")
+            self.assertNotIn("route", static_kwargs[-1])
+
+
 if __name__ == "__main__":
     unittest.main()
