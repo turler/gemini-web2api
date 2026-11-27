@@ -320,6 +320,10 @@ class AccountPool:
             raise ValueError(f"cooldown seconds must be >= 0, got {seconds!r}")
         with self._cond:
             slot = self._get_slot_locked(email)
+            if slot.status == "invalid":
+                if not slot.last_error:
+                    slot.last_error = reason
+                return
             slot.status = "cooldown"
             slot.cooldown_until = self._clock() + dur
             slot.last_error = reason

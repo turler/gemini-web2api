@@ -441,6 +441,44 @@ class AccountPoolTests(unittest.TestCase):
         with pool.lease() as lease:
             self.assertEqual(lease.account, self.acct_a)
 
+    def test_mark_cooldown_does_not_revive_invalid_account(self):
+        clock = FakeClock(100.0)
+        pool = AccountPool(
+            [self.acct_a, self.acct_b],
+            max_concurrency=2,
+            cooldown_sec=60.0,
+            clock=clock,
+        )
+
+        # Two concurrent leases on A: one fails with auth, the other with rate.
+        with pool.lease(pin="a@gmail.com") as lease1:
+            with pool.lease(pin="a@gmail.com") as lease2:
+                lease1.fail("auth", "401 expired")
+                lease2.fail("rate", "429")
+
+        # Direct mark_cooldown on an invalid account must also keep it invalid.
+        pool.mark_cooldown("a@gmail.com", "429 again", seconds=30.0)
+
+        snap = {row["email"]: row for row in pool.snapshot()}
+        self.assertEqual(snap["a@gmail.com"]["status"], "invalid")
+        self.assertEqual(snap["a@gmail.com"]["cooldown_remaining_sec"], 0.0)
+        self.assertIn("401 expired", snap["a@gmail.com"]["last_error"])
+
+        # Advancing clock well past cooldown never revives an invalid account.
+        clock.advance(120.0)
+        snap = {row["email"]: row for row in pool.snapshot()}
+        self.assertEqual(snap["a@gmail.com"]["status"], "invalid")
+        self.assertEqual(snap["a@gmail.com"]["cooldown_remaining_sec"], 0.0)
+        with self.assertRaises(NoAccountAvailable):
+            pool.lease(pin="a@gmail.com")
+
+        # Only mark_ok revives it.
+        pool.mark_ok("a@gmail.com")
+        snap = {row["email"]: row for row in pool.snapshot()}
+        self.assertEqual(snap["a@gmail.com"]["status"], "ok")
+        with pool.lease(pin="a@gmail.com") as lease:
+            self.assertEqual(lease.account, self.acct_a)
+
     def test_fail_upstream_keeps_status_ok_without_updating_last_ok(self):
         clock = FakeClock(100.0)
         pool = AccountPool([self.acct_a], clock=clock)
