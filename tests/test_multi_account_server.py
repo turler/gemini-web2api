@@ -11,7 +11,7 @@ from unittest import mock
 from urllib.parse import parse_qs
 
 from gemini_web2api import __main__ as cli_main
-from gemini_web2api.accounts import Account, AccountPool
+from gemini_web2api.accounts import Account, AccountPool, parse_accounts
 from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
 from gemini_web2api.cookiesrc import AuthError
 from gemini_web2api.gemini import UpstreamAuthError, UpstreamRateLimited
@@ -723,6 +723,47 @@ class MainStartupTests(unittest.TestCase):
         self.assertIn("cdp (http://127.0.0.1:19222)", out)
         self.assertNotIn("__Secure-1PSID", out)
         self.assertNotIn("SAPISID", out)
+
+
+class DeployFilesTests(unittest.TestCase):
+    def setUp(self):
+        self.repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def test_deploy_config_service_and_readme(self):
+        cfg_path = os.path.join(self.repo_root, "deploy", "config.multi.example.json")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+        self.assertEqual(cfg["port"], 18630)
+        self.assertEqual(cfg["host"], "0.0.0.0")
+        self.assertIs(cfg["temporary_chats"], True)
+        self.assertEqual(cfg["api_keys"], ["CHANGE_ME"])
+        self.assertEqual(cfg["cookie_source"], "cdp")
+        parsed = parse_accounts(cfg["accounts"])
+        self.assertEqual(
+            parsed,
+            [
+                Account("demo-a@gmail.com", 4),
+                Account("demo-b@gmail.com", 2),
+                Account("demo-c@gmail.com", 6),
+                Account("demo-d@gmail.com", 8),
+            ],
+        )
+
+        svc_path = os.path.join(self.repo_root, "deploy", "gemini2api.service")
+        with open(svc_path, "r", encoding="utf-8") as f:
+            svc = f.read()
+        self.assertIn("After=brave-cdp-tunnel.service", svc)
+        self.assertIn("Wants=brave-cdp-tunnel.service", svc)
+        self.assertIn("Restart=always", svc)
+        self.assertIn("RestartSec=5", svc)
+        self.assertIn("-m gemini_web2api --config %h/.config/gemini-web2api/config.json", svc)
+
+        readme_path = os.path.join(self.repo_root, "deploy", "README.md")
+        self.assertTrue(os.path.exists(readme_path))
+        with open(readme_path, "r", encoding="utf-8") as f:
+            deploy_readme = f.read()
+        self.assertIn("owner runs this", deploy_readme.lower())
 
 
 if __name__ == "__main__":

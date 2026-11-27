@@ -1,0 +1,12 @@
+[Unit]
+Description=gemini-web2api multi-account proxy
+After=brave-cdp-tunnel.service
+Wants=brave-cdp-tunnel.service
+
+[Service]
+ExecStart=<venv>/bin/python -m gemini_web2api --config %h/.config/gemini-web2api/config.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

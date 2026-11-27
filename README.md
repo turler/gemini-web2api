@@ -184,6 +184,55 @@ persisting conversations to the account history.
 
 When `api_keys` is `[]`, authentication is disabled. When one or more keys are set, `/v1/*` endpoints require `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
+## Multi-account mode (Brave CDP)
+
+To spread chat, Responses API, Google native, and tool-calling traffic across multiple Google accounts, configure `"accounts"` in `config.json` and run the modular package (`python -m gemini_web2api --config ...`). When `"accounts"` is unset or `null`, the server runs in single-account mode with zero behavior change.
+
+See [`deploy/config.multi.example.json`](deploy/config.multi.example.json) for a ready-to-use multi-account configuration and [`deploy/README.md`](deploy/README.md) for the systemd `--user` deployment checklist.
+
+### Multi-account configuration keys
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `accounts` | `null` | Enables multi-account mode when set. Accepts `"a@gmail.com:4,b@gmail.com:2"`, a list of `"email:u"` strings, or a list of `{"email": "...", "u": 4}` objects. |
+| `cookie_source` | `"file"` | `"cdp"` (read cookies live from Brave CDP) or `"file"` (shared cookie file). |
+| `cdp_url` | `"http://127.0.0.1:19222"` | Brave CDP HTTP endpoint used to discover the browser WebSocket (`<cdp_url>/json/version`). |
+| `account_max_concurrency` | `2` | Maximum concurrent in-flight requests leased per account. |
+| `account_cooldown_sec` | `60` | Cooldown duration (seconds) after an upstream rate-limit (`429` / `BardErrorInfo`). |
+| `cookie_refresh_sec` | `300` | In-memory cache TTL and background refresh interval (seconds) for cookies and per-account session tokens. |
+| `acquire_timeout_sec` | `120` | Maximum seconds a request waits for a busy account slot before returning `503`. |
+| `max_failover` | `1` | Maximum additional accounts tried on rate-limit or auth failures before the first byte is sent (unpinned requests only). |
+
+In multi-account mode, legacy single-account keys (`auth_user`, `xsrf_token`, non-default `gemini_bl`) are ignored with a startup warning.
+
+### Cookie safety rules
+
+- **Read-only CDP:** The only CDP method ever sent is `Storage.getCookies` (no `Storage.setCookies`, no `Network.*`, no `Target.*`). The proxy never writes back to Brave.
+- **No cookie rotation:** `RotateCookies` is never called.
+- **No disk persistence:** Cookies and `Set-Cookie` updates are held strictly in memory and never written to disk.
+- **No cookie logging:** Cookie values are never written to logs, error responses, or `/v1/accounts`.
+- **Account verification:** Each `/u/<N>/app` bootstrap verifies that the expected Gmail address is the sole Gmail address on the page; any mismatch immediately marks that account `invalid`.
+
+### Account pinning and response header
+
+- Every response in multi-account mode (both JSON and SSE streaming) includes the response header `X-Gemini-Account: <email>` identifying which account served the request.
+- Clients may pin a request to a specific configured account using either:
+  - the top-level JSON body field `"account": "user@gmail.com"` (stripped before prompt building), or
+  - the request header `X-Gemini-Account: user@gmail.com`.
+- When both are supplied, the JSON body `"account"` field takes precedence.
+- Pinned requests never fail over to another account.
+
+### Status endpoints and error codes
+
+- `GET /v1/accounts` (requires API key when `api_keys` is configured): returns `{"object": "list", "data": [...]}` with per-account `email`, `u`, `status` (`ok` | `cooldown` | `invalid`), `in_flight`, `cooldown_remaining_sec`, `last_error`, and `last_ok_age_sec` (never cookies). Returns `404` in single-account mode.
+- `GET /healthz` (no auth required):
+  - Multi-account mode: `200 {"ok": true, "accounts_ok": <n>}` when at least one account is `ok`, otherwise `503 {"ok": false, "accounts_ok": 0}`.
+  - Single-account mode: `200 {"ok": true}`.
+- Error responses:
+  - `400` `{"error": {"code": "invalid_request", "message": "..."}}`: unknown or forbidden `"account"` / `X-Gemini-Account` pin.
+  - `503` `{"error": {"code": "no_account_available", "message": "..."}}`: no usable account available, acquire timeout reached, or a pinned account failed/is unavailable.
+  - `502` `{"error": {"message": "upstream error: ..."}}`: upstream failure or failover budget exhausted.
+
 ## Docker
 
 ```bash
