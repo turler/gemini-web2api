@@ -189,3 +189,19 @@ class EmailMismatch(AuthError): ...
 - Cookie rotation of any kind, writing to Brave, storing cookies on disk.
 - Conversation affinity (the bridge resends the whole history on every request).
 - Installing or starting the service on wiink-1 (owner's step after review).
+
+## Clarifications (recorded by run gw2a-pool, 2026-11-27)
+- The legacy root file `gemini_web2api.py` is out of scope and unchanged.
+- `session.py` imports `Account` only under `typing.TYPE_CHECKING` (duck-typed `.email` / `.u_index`).
+- `NoAccountAvailable(Exception)` lives in `accounts.py`; `AuthError` lives in `cookiesrc.py` and is re-exported by
+  `session.py`; `EmailMismatch(AuthError)` lives in `session.py`.
+- `AccountPool.lease` raises `NoAccountAvailable` at once when no non-excluded account is `ok` (all invalid or
+  cooling down); it waits up to `acquire_timeout_sec` only when an `ok` account exists but is busy.
+- A rate/auth failure on a pinned request never fails over: the client gets 503 `no_account_available` with the
+  account state. Unpinned: failover up to `max_failover` (excluding failed accounts); when the budget is exhausted
+  the client gets today's 502 upstream error shape.
+- `AuthError` from `info()` or `UpstreamAuthError`: one `info(force=True)` and one retry on the same account, then
+  `lease.fail("auth")`; `EmailMismatch` fails the account at once. `info(force=True)` does not retry internally.
+- `UpstreamError` subclasses `RuntimeError`; `UpstreamAuthError` and `UpstreamRateLimited` subclass `UpstreamError`.
+- The refresh thread calls `mark_ok` only for `invalid` accounts; it never clears an active cooldown.
+- `FileCookieSource` with a missing/empty file raises `AuthError("cookie file missing or empty")`.
