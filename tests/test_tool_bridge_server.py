@@ -596,5 +596,142 @@ class ChatToolBridgeServerTests(_ServerTestBase):
         self.assertEqual(seen_prompts, [expected_prompt, expected_prompt])
 
 
+class ResponsesToolBridgeServerTests(_ServerTestBase):
+    """AC-7, AC-10 for /v1/responses."""
+
+    def test_responses_tool_call_and_result_round_trip(self):
+        rt, _sa, _sb = self._make_two_account_runtime()
+        port = self._start_server(rt)
+        flat_weather_tool = {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        }
+
+        # Turn 1: tool call returned as function_call item with compact JSON arguments
+        tool_reply = '```json\n{"tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}]}\n```'
+        with mock.patch("gemini_web2api.server.generate", return_value=tool_reply):
+            s1, h1, b1 = self._request(
+                port,
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gemini-3.6-flash",
+                    "input": "What is the weather in Hanoi?",
+                    "tools": [flat_weather_tool],
+                },
+            )
+
+        self.assertEqual(s1, 200)
+        self.assertIn(h1.get("X-Gemini-Account"), {"acct-a@example.com", "acct-b@example.com"})
+        resp1 = json.loads(b1)
+        self.assertEqual(len(resp1["output"]), 1)
+        item0 = resp1["output"][0]
+        self.assertEqual(item0["type"], "function_call")
+        self.assertEqual(item0["name"], "get_weather")
+        self.assertEqual(item0["arguments"], '{"city":"Hanoi"}')
+
+        # Turn 2: round-trip function_call + function_call_output -> Go history markers
+        captured_prompts = []
+
+        def fake_gen_turn2(prompt, *args, **kw):
+            captured_prompts.append(prompt)
+            return "It is 28°C in Hanoi."
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_gen_turn2):
+            s2, _h2, b2 = self._request(
+                port,
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gemini-3.6-flash",
+                    "input": [
+                        {"role": "user", "content": "What is the weather in Hanoi?"},
+                        {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "get_weather",
+                            "arguments": '{"city":"Hanoi"}',
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_1",
+                            "output": '{"temp":28}',
+                        },
+                    ],
+                    "tools": [flat_weather_tool],
+                },
+            )
+
+        self.assertEqual(s2, 200)
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn('[Call Tool: get_weather with ID call_1 and Input: {"city":"Hanoi"}]', captured_prompts[0])
+        self.assertIn('User: [Tool Result for ID call_1]: {"temp":28}', captured_prompts[0])
+        resp2 = json.loads(b2)
+        self.assertEqual(resp2["output"][0]["type"], "message")
+        self.assertEqual(resp2["output"][0]["content"][0]["text"], "It is 28°C in Hanoi.")
+
+        # Turn 3: invalid tool call under tool_choice="required" -> 502 + X-Gemini-Account
+        fail_calls = []
+
+        def fake_gen_fail(prompt, *args, session=None, **kw):
+            fail_calls.append(session.account.email)
+            return "Sorry, I cannot call tools."
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_gen_fail):
+            s3, h3, b3 = self._request(
+                port,
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gemini-3.6-flash",
+                    "input": "Check weather",
+                    "tools": [flat_weather_tool],
+                    "tool_choice": "required",
+                },
+            )
+
+        self.assertEqual(s3, 502)
+        self.assertEqual(len(fail_calls), 3)
+        self.assertEqual(len(set(fail_calls)), 1)
+        self.assertEqual(h3.get("X-Gemini-Account"), fail_calls[0])
+        err3 = json.loads(b3)
+        self.assertEqual(err3["error"]["type"], "api_error")
+        self.assertTrue(
+            err3["error"]["message"].startswith(
+                "gemini did not return a valid tool call after 3 attempts: "
+            )
+        )
+
+    def test_responses_no_tools_prompt_byte_identical(self):
+        rt, _sa, _sb = self._make_two_account_runtime()
+        port = self._start_server(rt)
+        seen = []
+
+        def fake_generate(prompt, *args, **kw):
+            seen.append(prompt)
+            return "Summary."
+
+        with mock.patch("gemini_web2api.server.generate", side_effect=fake_generate):
+            status, _headers, _body = self._request(
+                port,
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gemini-3.6-flash",
+                    "instructions": "Follow rules.",
+                    "input": "Summarize.",
+                },
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(seen, ["[System instruction]: Follow rules.\n\nSummarize."])
+
+
 if __name__ == "__main__":
     unittest.main()

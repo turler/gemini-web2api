@@ -1331,6 +1331,21 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     if item.get("type") == "function_call_output":
                         messages.append({"role": "tool", "tool_call_id": item.get("call_id", ""),
                                          "name": item.get("name", ""), "content": item.get("output", "")})
+                    elif item.get("type") == "function_call":
+                        messages.append({
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": item.get("call_id", item.get("id", "")),
+                                    "type": "function",
+                                    "function": {
+                                        "name": item.get("name", ""),
+                                        "arguments": item.get("arguments", "{}"),
+                                    },
+                                }
+                            ],
+                        })
                     elif item.get("type") in ("input_text", "input_image", "image"):
                         messages.append({"role": "user", "content": [item]})
                     elif item.get("role") == "assistant" or (item.get("type") == "message" and item.get("role") == "assistant"):
@@ -1355,71 +1370,95 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         role = item.get("role", "user")
                         messages.append({"role": role, "content": item.get("content", "")})
 
-        if tools:
-            tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("parameters", {})}}
-                     if t.get("type") == "function" and "function" not in t else t for t in tools]
-
-        tool_choice = req.get("tool_choice", "auto")
-        prompt, images = messages_to_prompt(messages, tools, tool_choice)
-        if not prompt.strip():
-            self.send_json({"error": {"message": "empty input"}}, 400)
-            return
+        norm_tools = normalize_tools(tools)
+        mode = tool_choice_mode(req.get("tool_choice", "auto"))
+        forced = forced_tool_name(req.get("tool_choice", "auto"))
+        use_bridge = bool(norm_tools) and mode != "none"
 
         extra_headers = None
-        if rt is not None:
-            if is_dynamic:
-                def _run_responses(sinfo, on_set_cookie, route):
-                    file_refs = _upload_images(images, session=sinfo)
-                    return generate(
-                        prompt,
-                        route.model.number,
-                        route.thinking,
-                        file_refs,
-                        None,
-                        session=sinfo,
-                        on_set_cookie=on_set_cookie,
-                        route=route,
-                    )
-
-                pooled = self._execute_pooled(
-                    pin,
-                    _run_responses,
-                    requested_model=requested_model,
-                    thinking=thinking,
-                )
-                if pooled is None:
-                    return
-                text, account_email, model_name = pooled
-                extra_headers = {"X-Gemini-Account": account_email}
-            else:
-                def _run_responses(sinfo, on_set_cookie):
-                    file_refs = _upload_images(images, session=sinfo)
-                    return generate(
-                        prompt,
-                        model_id,
-                        think_mode,
-                        file_refs,
-                        extra_fields,
-                        session=sinfo,
-                        on_set_cookie=on_set_cookie,
-                    )
-
-                pooled = self._execute_pooled(pin, _run_responses)
-                if pooled is None:
-                    return
-                text, account_email = pooled
-                extra_headers = {"X-Gemini-Account": account_email}
+        tool_calls = None
+        if use_bridge:
+            history, images = render_history(messages)
+            if not history.strip():
+                self.send_json({"error": {"message": "empty input"}}, 400)
+                return
+            prompt = build_prompt(norm_tools, mode, forced, history)
+            res = self._run_tool_bridge(
+                rt=rt,
+                pin=pin,
+                is_dynamic=is_dynamic,
+                requested_model=requested_model,
+                thinking=thinking,
+                model_name=model_name,
+                model_id=model_id,
+                think_mode=think_mode,
+                extra_fields=extra_fields,
+                prompt=prompt,
+                images=images,
+                tools=norm_tools,
+                mode=mode,
+                forced=forced,
+                google_error=False,
+            )
+            if res is None:
+                return
+            tool_calls, text, model_name, extra_headers = res
         else:
-            try:
-                file_refs = _upload_images(images)
-                text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-            except Exception as e:
-                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            prompt, images = messages_to_prompt(messages)
+            if not prompt.strip():
+                self.send_json({"error": {"message": "empty input"}}, 400)
                 return
 
-        tool_calls = None
-        if tools and text and tool_choice != "none":
-            text, tool_calls = parse_tool_calls(text)
+            if rt is not None:
+                if is_dynamic:
+                    def _run_responses(sinfo, on_set_cookie, route):
+                        file_refs = _upload_images(images, session=sinfo)
+                        return generate(
+                            prompt,
+                            route.model.number,
+                            route.thinking,
+                            file_refs,
+                            None,
+                            session=sinfo,
+                            on_set_cookie=on_set_cookie,
+                            route=route,
+                        )
+
+                    pooled = self._execute_pooled(
+                        pin,
+                        _run_responses,
+                        requested_model=requested_model,
+                        thinking=thinking,
+                    )
+                    if pooled is None:
+                        return
+                    text, account_email, model_name = pooled
+                    extra_headers = {"X-Gemini-Account": account_email}
+                else:
+                    def _run_responses(sinfo, on_set_cookie):
+                        file_refs = _upload_images(images, session=sinfo)
+                        return generate(
+                            prompt,
+                            model_id,
+                            think_mode,
+                            file_refs,
+                            extra_fields,
+                            session=sinfo,
+                            on_set_cookie=on_set_cookie,
+                        )
+
+                    pooled = self._execute_pooled(pin, _run_responses)
+                    if pooled is None:
+                        return
+                    text, account_email = pooled
+                    extra_headers = {"X-Gemini-Account": account_email}
+            else:
+                try:
+                    file_refs = _upload_images(images)
+                    text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+                except Exception as e:
+                    self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                    return
 
         rid = f"resp_{uuid.uuid4().hex[:16]}"
         mid = f"msg_{uuid.uuid4().hex[:12]}"

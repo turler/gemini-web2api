@@ -400,21 +400,13 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(events[-1][1]["response"]["status"], "completed")
         self.assertEqual(events[-1][1]["response"]["output"][0]["content"][0]["text"], "hello")
 
-    @mock.patch("gemini_web2api.server.parse_tool_calls")
-    @mock.patch("gemini_web2api.server.generate", return_value="tool output")
+    @mock.patch(
+        "gemini_web2api.server.generate",
+        return_value='```json\n{"tool_calls":[{"name":"get_weather","arguments":{"city":"Shanghai"}}]}\n```',
+    )
     def test_responses_function_call_stream_has_complete_event_sequence(
-        self, _generate, parse_tool_calls
+        self, _generate
     ):
-        parse_tool_calls.return_value = (
-            "",
-            [
-                {
-                    "id": "call_test",
-                    "type": "function",
-                    "function": {"name": "get_weather", "arguments": '{"city":"Shanghai"}'},
-                }
-            ],
-        )
 
         status, _, body = self.post_json(
             "/v1/responses",
