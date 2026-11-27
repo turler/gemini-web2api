@@ -113,44 +113,48 @@ class AccountSession:
         return "https://gemini.google.com/app?hl=en"
 
     def _fetch_once(self, force_cookies: bool) -> SessionInfo:
-        cookie_header = self._cookie_source.get_cookie_header(force=force_cookies)
-        u = self._account.u_index
-        status, final_url, html, set_cookies = self._http_get(
-            self._app_url(),
-            {"User-Agent": _USER_AGENT, "Cookie": cookie_header},
-        )
-        if (
-            urllib.parse.urlparse(final_url).hostname == "accounts.google.com"
-            or status in (401, 403)
-        ):
-            raise AuthError(f"auth failed for /u/{u}: status={status}")
-        if status >= 400:
-            raise AuthError(f"bootstrap HTTP {status}")
-
-        xsrf_m = _XSRF_RE.search(html)
-        bl_m = _BL_RE.search(html)
-        if xsrf_m is None or bl_m is None:
-            raise AuthError("missing SNlM0e or cfb2h")
-
-        emails = {e.lower() for e in _GMAIL_RE.findall(html)}
-        expected = self._account.email.strip().lower()
-        if emails != {expected}:
-            raise EmailMismatch(
-                f"expected {expected}, found {len(emails)} gmail address(es)"
+        try:
+            cookie_header = self._cookie_source.get_cookie_header(force=force_cookies)
+            u = self._account.u_index
+            status, final_url, html, set_cookies = self._http_get(
+                self._app_url(),
+                {"User-Agent": _USER_AGENT, "Cookie": cookie_header},
             )
+            if (
+                urllib.parse.urlparse(final_url).hostname == "accounts.google.com"
+                or status in (401, 403)
+            ):
+                raise AuthError(f"auth failed for /u/{u}: status={status}")
+            if status >= 400:
+                raise AuthError(f"bootstrap HTTP {status}")
 
-        merged, pairs = _apply_set_cookies(cookie_header, set_cookies)
-        sapisid = pairs.get("SAPISID") or None
-        info = SessionInfo(
-            account=self._account,
-            cookie_header=merged,
-            xsrf=xsrf_m.group(1),
-            bl=bl_m.group(1),
-            sapisid=sapisid,
-            fetched_at=self._clock(),
-        )
-        self._cached = info
-        return info
+            xsrf_m = _XSRF_RE.search(html)
+            bl_m = _BL_RE.search(html)
+            if xsrf_m is None or bl_m is None:
+                raise AuthError("missing SNlM0e or cfb2h")
+
+            emails = {e.lower() for e in _GMAIL_RE.findall(html)}
+            expected = self._account.email.strip().lower()
+            if emails != {expected}:
+                raise EmailMismatch(
+                    f"expected {expected}, found {len(emails)} gmail address(es)"
+                )
+
+            merged, pairs = _apply_set_cookies(cookie_header, set_cookies)
+            sapisid = pairs.get("SAPISID") or None
+            info = SessionInfo(
+                account=self._account,
+                cookie_header=merged,
+                xsrf=xsrf_m.group(1),
+                bl=bl_m.group(1),
+                sapisid=sapisid,
+                fetched_at=self._clock(),
+            )
+            self._cached = info
+            return info
+        except AuthError:
+            self._cached = None
+            raise
 
     def info(self, force: bool = False) -> SessionInfo:
         with self._lock:
