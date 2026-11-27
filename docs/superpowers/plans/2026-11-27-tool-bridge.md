@@ -422,3 +422,204 @@ def render_google_history(req: dict) -> tuple[str, list]:
      env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
      ```
      -> ALL tests PASS (145 existing + all new S1 tests).
+
+---
+
+## Phase 1 — Stream S2 (`s2-server`: Server Wiring, `tools.py` Cleanup, Docs & Server Tests)
+
+- **Delivers:** Full tool-bridge server wiring across `/v1/chat/completions` (non-stream + SSE tool-call delta chunks), `/v1/responses`, and `/v1beta/models/{model}:(stream)generateContent` with same-account retry pinning and `502` error responses, unused legacy tool helpers removed from `gemini_web2api/tools.py` while keeping non-tool prompts byte-identical, updated `README.md` "Tool Calling" documentation, updated legacy assertions in `tests/test_multi_account_server.py` and `tests/test_modular_sync.py`, and comprehensive server tests in `tests/test_tool_bridge_server.py` passing against a temporary D1 stub `gemini_web2api/tool_bridge.py`.
+- **Branch / Worktree:** `swarm/g2a-toolbridge/s2-server` (`wt/s2-server`) — runs in **parallel** with Phase 1 S1 (Decision D1).
+- **Owns (ONLY these files):** `gemini_web2api/server.py`, `gemini_web2api/tools.py`, `README.md`, `tests/test_tool_bridge_server.py` (new), old-format tool assertions only in `tests/test_multi_account_server.py` and `tests/test_modular_sync.py`, plus temporary stub `gemini_web2api/tool_bridge.py` (dropped in Phase 2 when merging `main` after S1).
+- **ADR range:** `ADR-201..209` (under `docs/adr/` only if a deviation must be recorded).
+- **Gate command:**
+  ```bash
+  env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
+  ```
+
+---
+
+### Task S2.1: Create Temporary D1 Stub `tool_bridge.py`, Clean Up `tools.py` & Add AC-10 Non-Tool Golden Tests
+
+- **Phase:** Phase 1 — Stream S2 (`s2-server`)
+- **Depends on:** None
+- **Difficulty:** Easy
+- **ACs:** AC-10 (non-tool prompts byte-identical to `main`), D1 (parallel stub)
+- **Files:**
+  - Create (temporary stub, replaced in Phase 2): `gemini_web2api/tool_bridge.py`
+  - Modify: `gemini_web2api/tools.py`
+  - Create: `tests/test_tool_bridge_server.py` (`NoToolGoldenPromptTests`)
+- **Interfaces:**
+  - Temporary stub `gemini_web2api/tool_bridge.py`: header `# TEMPORARY S2 STUB (D1) — replaced by S1's real gemini_web2api/tool_bridge.py on Phase 2 merge`; implements the exact frozen signatures (`MAX_ATTEMPTS = 3`, `InvalidToolCall`, `normalize_tools`, `tool_choice_mode`, `forced_tool_name`, `render_history`, `build_prompt`, `parse_reply`, `retry_suffix`, `run_bridge`, `google_tools`, `render_google_history`) with minimal stdlib logic sufficient for Wave 1 server wiring tests (no `try/except ImportError` needed in `server.py`).
+  - `gemini_web2api/tools.py`:
+    - Keep untouched: `MAX_IMAGE_B64_SIZE`, `_compress_b64_if_needed`, `_decode_data_url`, `_image_from_url`, `_image_from_part`.
+    - Keep non-tool `messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> tuple` (L132-168 behavior byte-identical) and `google_contents_to_prompt(req: dict) -> tuple` (non-tool `systemInstruction` + `contents` behavior byte-identical).
+    - Remove unused old tool code: `_build_tool_choice_instruction`, old `if tools and tool_choice != "none":` `# Tool Use` block in `messages_to_prompt`, `parse_tool_calls`, `build_tool_prompt`, `_google_tool_choice_instruction`, old `if tool_defs:` block in `google_contents_to_prompt`, `parse_google_function_calls`, and unused `import uuid`.
+- **TDD Steps:**
+  1. Create `tests/test_tool_bridge_server.py` with `NoToolGoldenPromptTests`:
+     - `test_no_tools_prompts_byte_identical_golden` (**AC-10**): pins exact `main` (`eb35020`) outputs of `messages_to_prompt` and `google_contents_to_prompt`:
+       - Chat (`system` + `user` + `assistant` + `user`): `"[System instruction]: Be concise.\n\nHello\n\n[Assistant]: Hi there!\n\nHow are you?"`
+       - Responses (`system` + `user`): `"[System instruction]: Follow rules.\n\nSummarize."`
+       - Google (`systemInstruction` + `user`/`model`/`user`): `"You are helpful.\n\nHi\n\n[Assistant]: Hello!\n\nBye"`
+       - Google with `tools` and `toolConfig.functionCallingConfig.mode == "NONE"`: `"Sys.\n\nHi"`
+     - `test_tools_image_helpers_preserved`: asserts `_compress_b64_if_needed`, `_decode_data_url`, `_image_from_url`, and `_image_from_part` remain importable and functional from `gemini_web2api.tools`.
+  2. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_tool_bridge_server` -> PASS on baseline `main`.
+  3. Create the minimal temporary D1 stub `gemini_web2api/tool_bridge.py` implementing all frozen interface symbols.
+  4. Wait to remove `parse_tool_calls` and `parse_google_function_calls` from `gemini_web2api/tools.py` until Task S2.2/S2.4 remove their imports in `server.py` (or update `server.py` imports in Task S2.2 and remove them right after so the gate never breaks mid-stream). In Task S2.1, remove only `_build_tool_choice_instruction`, `build_tool_prompt`, `_google_tool_choice_instruction`, and the old tool prompt blocks in `messages_to_prompt` / `google_contents_to_prompt` (keep `parse_tool_calls` / `parse_google_function_calls` until Task S2.4 removes their last caller in `server.py`, then delete both and unused `import uuid`).
+  5. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_tool_bridge_server tests.test_modular_sync` -> PASS.
+
+---
+
+### Task S2.2: Shared `_run_tool_bridge` Helper & Wire `_handle_chat` (Retries, Same-Account Pin, 502, SSE Delta Chunks)
+
+- **Phase:** Phase 1 — Stream S2 (`s2-server`)
+- **Depends on:** S2.1
+- **Difficulty:** Hard
+- **ACs:** AC-3, AC-4, AC-5, AC-6, AC-9, AC-10
+- **Files:**
+  - Modify: `gemini_web2api/server.py`
+  - Modify: `tests/test_tool_bridge_server.py`
+  - Modify: `tests/test_multi_account_server.py` (ONLY L519 & L567-568 old-format tool assertions)
+- **Interfaces:**
+  - In `gemini_web2api/server.py`:
+    - Import from `.tool_bridge`: `InvalidToolCall`, `build_prompt`, `forced_tool_name`, `google_tools`, `normalize_tools`, `render_google_history`, `render_history`, `run_bridge`, `tool_choice_mode`.
+    - Add module-level `class _PooledResponseSent(Exception): pass`.
+    - Add `GeminiHandler._run_tool_bridge(self, *, rt, pin, is_dynamic, requested_model, thinking, model_name, model_id, think_mode, extra_fields, prompt, images, tools, mode, forced, google_error=False)`:
+      - Holds `chosen_account: str | None = None`, `resolved_model = model_name`, `cached_file_refs: dict[str | None, list | None] = {}`.
+      - Inner `generate_once(cur_prompt: str) -> str`:
+        - Multi-account (`rt is not None`):
+          - `attempt_pin = chosen_account if chosen_account is not None else pin`
+          - Dynamic branch: `_run(sinfo, on_set_cookie, route)` uploads images once per `sinfo.account.email` (cached in `cached_file_refs`), calls `generate(cur_prompt, route.model.number, route.thinking, file_refs, None, session=sinfo, on_set_cookie=on_set_cookie, route=route)`. Calls `self._execute_pooled(attempt_pin, _run, requested_model=requested_model, thinking=thinking)`. If `pooled is None`: `raise _PooledResponseSent()`. Sets `chosen_account = email`, `resolved_model = canonical_name`, returns `text`.
+          - Static branch: `_run(sinfo, on_set_cookie)` caches `file_refs`, calls `generate(cur_prompt, model_id, think_mode, file_refs, extra_fields, session=sinfo, on_set_cookie=on_set_cookie)`. Calls `self._execute_pooled(attempt_pin, _run)`. If `pooled is None`: `raise _PooledResponseSent()`. Sets `chosen_account = email`, returns `text`.
+        - Single-account (`rt is None`):
+          - Uploads `images` once (cached under `None`); calls `generate(cur_prompt, model_id, think_mode, file_refs, extra_fields)`; on `Exception as e`, calls `self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)` and raises `_PooledResponseSent()`.
+      - Runs `calls, content = run_bridge(generate_once, prompt, tools, mode, forced)`.
+      - `except _PooledResponseSent: return None`
+      - `except InvalidToolCall as e:`
+        - `extra = {"X-Gemini-Account": chosen_account} if chosen_account else None`
+        - If `google_error`: `self.send_json({"error": {"code": 502, "message": str(e), "status": "UNAVAILABLE"}}, 502, extra_headers=extra)`
+        - Else: `self.send_json({"error": {"message": str(e), "type": "api_error"}}, 502, extra_headers=extra)`
+        - `return None`
+      - Returns `(calls, content, resolved_model, {"X-Gemini-Account": chosen_account} if chosen_account else None)`.
+    - In `_handle_chat`:
+      - Compute `norm_tools = normalize_tools(req.get("tools"))`, `mode = tool_choice_mode(req.get("tool_choice", "auto"))`, `forced = forced_tool_name(req.get("tool_choice", "auto"))`, `use_bridge = bool(norm_tools) and mode != "none"`.
+      - When `not use_bridge`: exact existing `messages_to_prompt(req.get("messages", []))` + existing streaming/non-streaming code untouched (no `parse_tool_calls`).
+      - When `use_bridge`: `history, images = render_history(req.get("messages", []))`; if `not history.strip()` -> 400 `"empty prompt"`; `prompt = build_prompt(norm_tools, mode, forced, history)`; `res = self._run_tool_bridge(...)`; if `res is None`: `return`; unpack `tool_calls, text, model_name, extra_headers = res`.
+      - Non-stream response: `msg = {"role": "assistant", "content": text or None}`; if `tool_calls`: `msg["tool_calls"] = tool_calls`; `finish = "tool_calls" if tool_calls else "stop"`; return existing OpenAI JSON payload with `extra_headers`.
+      - Stream response (`stream: true`, **AC-9**):
+        - Call `self._start_sse(extra_headers=extra_headers)`.
+        - If `tool_calls`:
+          - For `idx, tc` in `enumerate(tool_calls)`: emit chunk with `delta = {"tool_calls": [{"index": idx, "id": tc["id"], "type": "function", "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}}]}` (plus `"role": "assistant"` when `idx == 0`), `finish_reason: None`.
+          - Emit final chunk with `delta = {}`, `finish_reason: "tool_calls"`.
+          - Emit `data: [DONE]\n\n` and flush.
+        - Else (plain text reply under `auto`): emit one chunk with `delta = {"role": "assistant", "content": text or ""}`, `finish_reason: "stop"`, then `data: [DONE]\n\n` and flush.
+- **TDD Steps:**
+  1. Add `ChatToolBridgeServerTests` to `tests/test_tool_bridge_server.py` (using a two-account `MultiAccountRuntime` with `acct-a@example.com` and `acct-b@example.com`, ephemeral `127.0.0.1:0` server, and mocked `gemini_web2api.server.generate` — zero `@gmail.com`, zero network):
+     - `test_chat_forced_tool_retries_three_times_on_same_account` (**AC-3**): fake `generate` records `(session.account.email, prompt)` and yields `["Sure.", '{"tool_calls":[{"name":"done","arguments":{}}]}', '```json\n{"tool_calls":[{"name":"done","arguments":{"answer":"Done.","document":{"title":"Test","body":"Body"}}}]}\n```']` for forced `done`. Asserts HTTP `200`, 1 `done` call with compact JSON args, `len(calls) == 3`, all 3 calls hit the SAME account matching `X-Gemini-Account`, and retry prompts 2 & 3 contain `"Your previous reply could not be used"`.
+     - `test_chat_forced_and_required_prose_only_returns_502_after_3_attempts` (**AC-4**): sub-cases for `tool_choice="required"` and `tool_choice={"type":"function","function":{"name":"done"}}` where `generate` always returns `"I can help with that."`. Asserts HTTP `502`, exactly 3 upstream calls on the same account, header `X-Gemini-Account` set, body `{"error":{"message":"gemini did not return a valid tool call after 3 attempts: ...","type":"api_error"}}`, and no `tool_calls` or raw JSON leaked in any 200 body.
+     - `test_chat_jsx_malformed_retry_fenced_exact_and_autolink_strip` (**AC-5**): (a) reply 1 is ```` ```json ```` with re-quoted JSX `at="{at}"` -> retried (never returned as assistant content), reply 2 is valid fenced JSX -> 200 with byte-exact `export const Timer = ({ at }) => <Clock at={at} label="t" />;`; (b) reply with `[https://example.com/docs/api?v=2](https://example.com/docs/api?v=2)` in `url` arg -> 200 with plain URL `"https://example.com/docs/api?v=2"`.
+     - `test_chat_auto_plain_text_reply_single_attempt` (**AC-6**): `tool_choice="auto"`, `generate` returns `"The guild was founded by Aria Venn."` -> HTTP `200`, `finish_reason == "stop"`, `message.content == "The guild was founded by Aria Venn."`, `message` has no `tool_calls`, exactly 1 upstream call.
+     - `test_chat_stream_with_tools_emits_delta_chunks_and_done` (**AC-9**): (a) 2 tool calls returned under `stream: true` -> SSE chunks[0] has `delta.role == "assistant"`, `delta.tool_calls[0].index == 0`, `finish_reason is None`; chunks[1] has `delta.tool_calls[0].index == 1`, no `"role"`, `finish_reason is None`; chunks[2] has `delta == {}`, `finish_reason == "tool_calls"`; body ends with `data: [DONE]\n\n`; `X-Gemini-Account` header set; (b) `auto` plain-text reply under `stream: true` -> content chunk with `finish_reason == "stop"` + `data: [DONE]\n\n`.
+     - `test_chat_upstream_failover_before_bridge_retry_pins_winning_account`: attempt 1 raises `UpstreamRateLimited` on `acct-a@example.com` -> `_execute_pooled` fails over to `acct-b@example.com` which returns `"Sure."` -> bridge retry attempt 2 runs on `acct-b@example.com` (NOT `acct-a@example.com`) and returns valid tool call -> HTTP `200` with `X-Gemini-Account: acct-b@example.com`.
+     - `test_chat_no_tools_and_tool_choice_none_skip_bridge`: asserts exact non-tool golden prompt reaches `generate` when `tools` omitted or `tool_choice == "none"`.
+  2. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_tool_bridge_server` -> confirm new tests FAIL.
+  3. Implement `_PooledResponseSent`, `_run_tool_bridge`, and `_handle_chat` wiring in `gemini_web2api/server.py`.
+  4. Update `tests/test_multi_account_server.py` ONLY at L519 (replace old ```` ```tool_call ```` reply with ```` ```json\n{"tool_calls":[{"name":"get_weather","arguments":{"city":"Hanoi"}}]}\n``` ````) and L567-568 (assert `chunks[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "get_weather"`, `chunks[0]["choices"][0]["finish_reason"] is None`, and `chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"`).
+  5. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_tool_bridge_server tests.test_multi_account_server` -> PASS.
+
+---
+
+### Task S2.3: Wire `_handle_responses` (Responses API Tool Bridge & Round-Trip)
+
+- **Phase:** Phase 1 — Stream S2 (`s2-server`)
+- **Depends on:** S2.2
+- **Difficulty:** Medium
+- **ACs:** AC-7, AC-10
+- **Files:**
+  - Modify: `gemini_web2api/server.py`
+  - Modify: `tests/test_tool_bridge_server.py`
+  - Modify: `tests/test_modular_sync.py` (ONLY L403-418 removing `@mock.patch("gemini_web2api.server.parse_tool_calls")`)
+- **Interfaces:**
+  - In `_handle_responses`:
+    - Input conversion (L1122-1152): add `elif item.get("type") == "function_call":` branch converting top-level `{"type":"function_call","call_id":...,"name":...,"arguments":...}` to `{"role":"assistant","content":None,"tool_calls":[{"id":item.get("call_id", item.get("id", "")),"type":"function","function":{"name":item.get("name",""),"arguments":item.get("arguments","{}")}}]}` (existing `function_call_output` already produces `{"role":"tool","tool_call_id":...,"name":...,"content":...}`).
+    - Normalize tools via `norm_tools = normalize_tools(req.get("tools"))`, `mode = tool_choice_mode(req.get("tool_choice", "auto"))`, `forced = forced_tool_name(req.get("tool_choice", "auto"))`, `use_bridge = bool(norm_tools) and mode != "none"`.
+    - When `not use_bridge`: exact existing `messages_to_prompt(messages)` + existing generation code (byte-identical for no-tools!).
+    - When `use_bridge`: `history, images = render_history(messages)`; if `not history.strip()` -> 400 `"empty input"`; `prompt = build_prompt(norm_tools, mode, forced, history)`; call `self._run_tool_bridge(...)`. On success, map `tool_calls` to existing `{"type":"function_call","id":tc["id"],"call_id":tc["id"],"name":tc["function"]["name"],"arguments":tc["function"]["arguments"],"status":"completed"}` items (both JSON and Responses SSE stream events already emit `function_call` items!).
+- **TDD Steps:**
+  1. Add `ResponsesToolBridgeServerTests` to `tests/test_tool_bridge_server.py`:
+     - `test_responses_tool_call_and_result_round_trip` (**AC-7**):
+       - Turn 1: `POST /v1/responses` with flat Responses tool `{"type":"function","name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}` -> fake `generate` returns fenced bridge JSON -> asserts HTTP `200`, `output[0]["type"] == "function_call"`, `output[0]["name"] == "get_weather"`, `output[0]["arguments"] == '{"city":"Hanoi"}'` (compact JSON, no spaces).
+       - Turn 2: `POST /v1/responses` passing `input` with user message + `{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":'{"city":"Hanoi"}'}` + `{"type":"function_call_output","call_id":"call_1","output":'{"temp":28}'}` -> asserts prompt sent to `generate` contains `[Call Tool: get_weather with ID call_1 and Input: {"city":"Hanoi"}]` and `User: [Tool Result for ID call_1]: {"temp":28}`, and plain-text reply returns HTTP `200` `message` item.
+       - Invalid tool call under `tool_choice="required"` (3 prose replies) -> HTTP `502` with OpenAI error body and `X-Gemini-Account`.
+     - `test_responses_no_tools_prompt_byte_identical` (**AC-10**): `POST /v1/responses` without `tools` sends exact `"[System instruction]: Follow rules.\n\nSummarize."` to `generate`.
+  2. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_tool_bridge_server` -> confirm new Responses tests FAIL.
+  3. Wire `_handle_responses` in `gemini_web2api/server.py`.
+  4. Update `tests/test_modular_sync.py` L403-418: remove `@mock.patch("gemini_web2api.server.parse_tool_calls")` and set `@mock.patch("gemini_web2api.server.generate", return_value='```json\n{"tool_calls":[{"name":"get_weather","arguments":{"city":"Shanghai"}}]}\n```')`.
+  5. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_tool_bridge_server tests.test_modular_sync` -> PASS.
+
+---
+
+### Task S2.4: Wire `_handle_google_generate` & Finish `tools.py` Dead-Code Removal
+
+- **Phase:** Phase 1 — Stream S2 (`s2-server`)
+- **Depends on:** S2.3
+- **Difficulty:** Medium
+- **ACs:** AC-8, AC-10
+- **Files:**
+  - Modify: `gemini_web2api/server.py`
+  - Modify: `gemini_web2api/tools.py` (remove now-unused `parse_tool_calls`, `parse_google_function_calls`, and `import uuid`)
+  - Modify: `tests/test_tool_bridge_server.py`
+- **Interfaces:**
+  - In `_handle_google_generate`:
+    - Call `g_tools, g_mode, g_allowed = google_tools(req)`.
+    - `has_tools = bool(g_tools) and g_mode != "none"`.
+    - `g_forced = g_allowed[0] if g_mode == "function" and len(g_allowed) == 1 else ""`.
+    - When `not has_tools`: exact existing `google_contents_to_prompt(req)` + streaming/non-streaming code untouched (no `parse_google_function_calls`).
+    - When `has_tools`:
+      - `history, images = render_google_history(req)`; if `not history.strip()` -> 400 `"empty content"`; `prompt = build_prompt(g_tools, g_mode, g_forced, history)`.
+      - Call `res = self._run_tool_bridge(..., tools=g_tools, mode=g_mode, forced=g_forced, google_error=True)`; if `res is None`: `return`; unpack `tool_calls, text, model_name, extra_headers = res`.
+      - Build `response_parts`: if `tool_calls`, append `{"functionCall": {"name": tc["function"]["name"], "args": json.loads(tc["function"]["arguments"])}}` for each call; else append `{"text": text or "I apologize, but I was unable to generate a response. Please try again."}`.
+      - Emit existing Google JSON or SSE `data: <response_obj>\n\n` response with `extra_headers`.
+  - Remove `parse_tool_calls` and `parse_google_function_calls` from `gemini_web2api/server.py` L23 imports and delete both functions + unused `import uuid` from `gemini_web2api/tools.py`.
+- **TDD Steps:**
+  1. Add `GoogleToolBridgeServerTests` to `tests/test_tool_bridge_server.py`:
+     - `test_google_tool_bridge_function_call_modes_history_and_502` (**AC-8**):
+       - (a) `AUTO` mode + bridge JSON reply -> HTTP `200`, `candidates[0].content.parts == [{"functionCall": {"name": "get_weather", "args": {"city": "Hanoi"}}}]` (`args` is a JSON object, NOT a string).
+       - (b) `ANY` + `allowedFunctionNames: ["only_this"]` -> prompt contains `- You must return exactly one tool call with name: only_this`, filters out non-allowed declarations, and forces `"only_this"`.
+       - (c) `NONE` mode with tools declared -> bypasses bridge completely, sends exact non-tool golden prompt `"Sys.\n\nHi"` to `generate`, returns plain text `parts`.
+       - (d) Multi-turn history with `systemInstruction` + `functionCall` + `functionResponse` -> prompt contains `System: ...`, `Model: [Call Tool: get_weather with Input: {"city":"Hanoi"}]`, and `User: [Tool Result for get_weather]: {"temp":25}`.
+       - (e) `ANY` mode with 3 prose replies -> HTTP `502`, body `{"error": {"code": 502, "message": "gemini did not return a valid tool call after 3 attempts: ...", "status": "UNAVAILABLE"}}`, header `X-Gemini-Account` set, 3 upstream calls on the same account.
+     - `test_google_no_tools_prompt_byte_identical` (**AC-10**): `POST /v1beta/models/gemini-3.6-flash:generateContent` without `tools` sends exact `"You are helpful.\n\nHi\n\n[Assistant]: Hello!\n\nBye"` to `generate`.
+  2. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_tool_bridge_server` -> confirm new Google tests FAIL.
+  3. Wire `_handle_google_generate`, remove old tool parser imports from `server.py`, and remove `parse_tool_calls`, `parse_google_function_calls`, and unused `import uuid` from `gemini_web2api/tools.py`.
+  4. Run `env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests` -> PASS.
+
+---
+
+### Task S2.5: Update `README.md` "Tool Calling" Section & S2 Wave 1 Gate Check
+
+- **Phase:** Phase 1 — Stream S2 (`s2-server`)
+- **Depends on:** S2.4
+- **Difficulty:** Easy
+- **ACs:** AC-11
+- **Files:**
+  - Modify: `README.md` (`## Tool Calling`, L313-328)
+  - Modify: `tests/test_tool_bridge_server.py`
+- **TDD Steps:**
+  1. Add `test_readme_documents_tool_bridge` (**AC-11**) to `tests/test_tool_bridge_server.py`: reads `README.md` and asserts the `## Tool Calling` section documents the bridge (```` ```json ```` fence / third-person agent framing), up to 3 retry attempts on the same account, `502` error meaning, and history markers (`[Call Tool:` and `[Tool Result for ID`).
+  2. Update `README.md` `## Tool Calling` section to explain:
+     - Supported endpoints: `/v1/chat/completions` (non-streaming and `stream: true` tool-call deltas), `/v1/responses`, and Google `/v1beta/models/{model}:generateContent` / `:streamGenerateContent`.
+     - How the tool bridge works: third-person software-agent framing, single ```` ```json ```` code fence, lenient JSON repair and auto-linked URL unwrapping, recursive required-argument validation.
+     - Retries & account affinity: up to 3 attempts with a failure explanation appended to the prompt, pinned to the same account and route that served attempt 1 (upstream auth/rate-limit errors still use the account pool's normal failover).
+     - `502` error meaning: if all 3 attempts fail to produce a valid tool call, the gateway returns HTTP `502` (`{"error":{"message":"gemini did not return a valid tool call after 3 attempts: ...","type":"api_error"}}` on OpenAI endpoints; `{"error":{"code":502,"message":...,"status":"UNAVAILABLE"}}` on Google `/v1beta`) instead of fabricating a call or leaking raw JSON as assistant text.
+     - History format: previous tool calls appear as `[Call Tool: <name> with ID <id> and Input: <arguments>]` (Google: `[Call Tool: <name> with Input: <args>]`) and tool results as `[Tool Result for ID <id>]: <content>` (Google: `[Tool Result for <name>]: <response>`).
+     - Requests without `tools` (or with `tool_choice: "none"` / `mode: "NONE"`) bypass the bridge completely.
+  3. Confirm S2 only edited owned files and zero real emails/secrets exist:
+     ```bash
+     git diff --name-only main...HEAD
+     ! git diff main...HEAD | grep -E '^\+.*[A-Za-z0-9._%+-]+@gmail\.com'
+     ```
+  4. Run full gate:
+     ```bash
+     env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
+     ```
+     -> ALL tests PASS (145 existing + all new S2 tests against stub).
