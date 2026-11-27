@@ -16,7 +16,7 @@ _AUTOLINK_RE = re.compile(
 )
 _CODE_FENCE_OPEN_RE = re.compile(r"^```(?:json|JSON)?[ \t]*\r?\n?")
 _TOOL_CALLS_KEY_RE = re.compile(r'"tool_calls"\s*:')
-_OUTER_TOOL_CALLS_OBJ_RE = re.compile(r'\{\s*"tool_calls"\s*:')
+_OUTER_BRIDGE_OBJ_RE = re.compile(r'\{\s*"(?:tool_calls|content)"\s*:')
 _BRIDGE_KEYS = frozenset(("tool_calls", "content"))
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
@@ -503,27 +503,25 @@ def parse_reply(text: str, tools: list[dict], forced: str) -> tuple[list[dict], 
 
     payload, err_detail = _decode_bridge_payload(cleaned)
     has_tool_calls_key = bool(_TOOL_CALLS_KEY_RE.search(cleaned))
-    if payload is None:
-        if has_tool_calls_key:
-            match = _OUTER_TOOL_CALLS_OBJ_RE.search(cleaned)
-            if match is not None:
-                obj = _extract_first_json_object(cleaned[match.start() :])
-                if obj:
-                    payload, obj_err = _decode_bridge_payload(obj, strict_keys=True)
-                    if payload is None and obj_err and not err_detail:
-                        err_detail = obj_err
-        else:
-            pos = cleaned.find("{")
-            while pos >= 0 and payload is None:
-                obj = _extract_first_json_object(cleaned[pos:])
-                if obj:
-                    payload, obj_err = _decode_bridge_payload(obj, strict_keys=True)
-                    if payload is None and obj_err and not err_detail:
-                        err_detail = obj_err
-                    if payload is None and not obj_err:
-                        pos = cleaned.find("{", pos + len(obj))
-                        continue
-                pos = cleaned.find("{", pos + 1)
+    # Scan every '{': a valid non-bridge object is skipped past its end; a malformed
+    # outer bridge candidate ('{' whose first key is tool_calls/content), or any
+    # malformed object wrapping a "tool_calls" key, stops the scan so nothing inside
+    # it (e.g. an unescaped nested tool_calls) is ever used.
+    pos = cleaned.find("{") if payload is None else -1
+    while pos >= 0:
+        obj = _extract_first_json_object(cleaned[pos:])
+        obj_err = "unterminated JSON object"
+        if obj:
+            payload, obj_err = _decode_bridge_payload(obj, strict_keys=True)
+            if payload is not None:
+                break
+            if not obj_err:
+                pos = cleaned.find("{", pos + len(obj))
+                continue
+        if _OUTER_BRIDGE_OBJ_RE.match(cleaned, pos) or _TOOL_CALLS_KEY_RE.search(obj):
+            err_detail = err_detail or obj_err
+            break
+        pos = cleaned.find("{", pos + 1)
 
     if payload is None:
         if has_tool_calls_key:
