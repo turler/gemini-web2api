@@ -1,7 +1,7 @@
 """Per-account Gemini Web session bootstrap and in-memory cookie state."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import ssl
 import threading
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 from .cookiesrc import AuthError, CookieSource
 
@@ -22,6 +23,7 @@ _USER_AGENT = (
 )
 _XSRF_RE = re.compile(r'"SNlM0e":"([^"]+)"')
 _BL_RE = re.compile(r'"cfb2h":"([^"]+)"')
+_SID_RE = re.compile(r'"FdrFJe":"([^"]+)"')
 _GMAIL_RE = re.compile(r"[\w.+-]+@gmail\.com", re.IGNORECASE)
 
 
@@ -37,6 +39,8 @@ class SessionInfo:
     bl: str
     sapisid: str | None
     fetched_at: float
+    sid: str | None = None
+    gen_id: str = field(default_factory=lambda: str(uuid.uuid4()).upper())
 
 
 def _parse_cookie_header(header: str) -> dict[str, str]:
@@ -105,6 +109,7 @@ class AccountSession:
         self._max_age_sec = max_age_sec
         self._lock = threading.Lock()
         self._cached: SessionInfo | None = None
+        self._gen_id = str(uuid.uuid4()).upper()
 
     def _app_url(self) -> str:
         u = self._account.u_index
@@ -142,6 +147,8 @@ class AccountSession:
 
             merged, pairs = _apply_set_cookies(cookie_header, set_cookies)
             sapisid = pairs.get("SAPISID") or None
+            sid_m = _SID_RE.search(html)
+            sid = sid_m.group(1) if sid_m else None
             info = SessionInfo(
                 account=self._account,
                 cookie_header=merged,
@@ -149,6 +156,8 @@ class AccountSession:
                 bl=bl_m.group(1),
                 sapisid=sapisid,
                 fetched_at=self._clock(),
+                sid=sid,
+                gen_id=self._gen_id,
             )
             self._cached = info
             return info
