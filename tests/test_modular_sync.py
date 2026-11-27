@@ -1,14 +1,29 @@
 import http.client
 import base64
+from email.message import Message
+import io
 import json
 import threading
 import unittest
 from unittest import mock
+import urllib.error
 from urllib.parse import parse_qs
 
+from gemini_web2api.accounts import Account
 from gemini_web2api.config import CONFIG, DEFAULT_CONFIG, validate_multi_account_config
-from gemini_web2api.gemini import _build_headers, _build_payload, _get_url
+from gemini_web2api.gemini import (
+    UpstreamAuthError,
+    UpstreamError,
+    UpstreamRateLimited,
+    _build_headers,
+    _build_payload,
+    _get_url,
+    generate,
+    generate_stream,
+    make_sapisidhash,
+)
 from gemini_web2api.server import GeminiHandler, ThreadedServer
+from gemini_web2api.session import SessionInfo
 from gemini_web2api.tools import google_contents_to_prompt, messages_to_prompt
 
 
@@ -596,6 +611,161 @@ class MultiAccountConfigTests(unittest.TestCase):
         self.assertIn("auth_user", warnings[0])
         self.assertIn("xsrf_token", warnings[0])
         self.assertIn("gemini_bl", warnings[0])
+
+
+class GeminiSessionClientTests(unittest.TestCase):
+    def setUp(self):
+        self.original_config = dict(CONFIG)
+        CONFIG["log_requests"] = False
+        CONFIG["retry_attempts"] = 3
+        CONFIG["retry_delay_sec"] = 0
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self.original_config)
+
+    def _make_session(self, email="user@gmail.com", u_index=4):
+        return SessionInfo(
+            account=Account(email=email, u_index=u_index),
+            cookie_header="SID=FAKE; SAPISID=SAP_S",
+            xsrf="XSRF_S",
+            bl="boq_live",
+            sapisid="SAP_S",
+            fetched_at=100.0,
+        )
+
+    def _fake_resp(self, body_str, *, url="https://gemini.google.com/u/4/app", set_cookies=()):
+        resp = mock.MagicMock()
+        resp.geturl.return_value = url
+        headers = Message()
+        for sc in set_cookies:
+            headers.add_header("Set-Cookie", sc)
+        resp.headers = headers
+        resp.read.return_value = body_str.encode("utf-8")
+        return resp
+
+    def test_session_overrides_url_headers_and_payload(self):
+        CONFIG["auth_user"] = "9"
+        CONFIG["xsrf_token"] = "XSRF_GLOBAL"
+        CONFIG["gemini_bl"] = "boq_global"
+
+        sess4 = self._make_session(u_index=4)
+        with mock.patch("gemini_web2api.gemini.time.time", return_value=1700000123), \
+             mock.patch("gemini_web2api.gemini.load_cookie", side_effect=AssertionError("must not call load_cookie")):
+            url4 = _get_url(sess4)
+            hdr4 = _build_headers(sess4)
+            body4 = _build_payload("hi", 1, 4, session=sess4)
+            expected_auth = make_sapisidhash("SAP_S")
+
+        self.assertIn("/u/4/_/BardChatUi/", url4)
+        self.assertIn("bl=boq_live", url4)
+        self.assertEqual(hdr4["X-Goog-AuthUser"], "4")
+        self.assertEqual(hdr4["Referer"], "https://gemini.google.com/u/4/app")
+        self.assertEqual(hdr4["Cookie"], "SID=FAKE; SAPISID=SAP_S")
+        self.assertEqual(hdr4["Authorization"], expected_auth)
+        self.assertEqual(parse_qs(body4)["at"], ["XSRF_S"])
+
+        sess0 = self._make_session(u_index=0)
+        with mock.patch("gemini_web2api.gemini.time.time", return_value=1700000123), \
+             mock.patch("gemini_web2api.gemini.load_cookie", side_effect=AssertionError("must not call load_cookie")):
+            url0 = _get_url(sess0)
+            hdr0 = _build_headers(sess0)
+
+        self.assertNotIn("/u/", url0)
+        self.assertNotIn("X-Goog-AuthUser", hdr0)
+        self.assertEqual(hdr0["Referer"], "https://gemini.google.com/app")
+
+    def test_generate_invokes_on_set_cookie_callback(self):
+        sess = self._make_session(u_index=4)
+        inner_payload = json.dumps([None, None, None, None, [[None, ["hello world"]]]])
+        wrb_line = json.dumps([["wrb.fr", None, inner_payload]]) + (" " * 200)
+        fake_resp = self._fake_resp(
+            wrb_line,
+            set_cookies=["SIDCC=NEW; Path=/"],
+        )
+        received = []
+        with mock.patch("gemini_web2api.gemini.urllib.request.urlopen", return_value=fake_resp):
+            out = generate("hi", 1, 4, session=sess, on_set_cookie=received.append)
+
+        self.assertEqual(out, "hello world")
+        self.assertEqual(received, [["SIDCC=NEW; Path=/"]])
+
+    def test_generate_401_403_redirect_raises_upstream_auth_without_retry(self):
+        sess = self._make_session()
+        for code in (401, 403):
+            err = urllib.error.HTTPError(
+                "https://gemini.google.com/u/4/app",
+                code,
+                "Auth",
+                Message(),
+                io.BytesIO(b""),
+            )
+            with mock.patch("gemini_web2api.gemini.urllib.request.urlopen", side_effect=err) as urlopen:
+                with self.assertRaises(UpstreamAuthError):
+                    generate("hi", 1, 4, session=sess)
+                self.assertEqual(urlopen.call_count, 1)
+
+        redirect_resp = self._fake_resp("<html>signin</html>", url="https://accounts.google.com/signin")
+        with mock.patch("gemini_web2api.gemini.urllib.request.urlopen", return_value=redirect_resp) as urlopen:
+            with self.assertRaises(UpstreamAuthError):
+                generate("hi", 1, 4, session=sess)
+            self.assertEqual(urlopen.call_count, 1)
+
+    def test_generate_429_and_bard_error_info_raise_rate_limited_without_retry(self):
+        sess = self._make_session()
+        err429 = urllib.error.HTTPError(
+            "https://gemini.google.com/u/4/app",
+            429,
+            "Too Many Requests",
+            Message(),
+            io.BytesIO(b""),
+        )
+        with mock.patch("gemini_web2api.gemini.urllib.request.urlopen", side_effect=err429) as urlopen:
+            with self.assertRaises(UpstreamRateLimited):
+                generate("hi", 1, 4, session=sess)
+            self.assertEqual(urlopen.call_count, 1)
+
+        bard_resp = self._fake_resp('["BardErrorInfo [1050]"]')
+        with mock.patch("gemini_web2api.gemini.urllib.request.urlopen", return_value=bard_resp) as urlopen:
+            with self.assertRaises(UpstreamRateLimited):
+                generate("hi", 1, 4, session=sess)
+            self.assertEqual(urlopen.call_count, 1)
+
+    def test_generate_500_retries_then_raises_upstream_error(self):
+        CONFIG["retry_attempts"] = 2
+        CONFIG["retry_delay_sec"] = 0
+        sess = self._make_session()
+        err500 = urllib.error.HTTPError(
+            "https://gemini.google.com/u/4/app",
+            500,
+            "Server Error",
+            Message(),
+            io.BytesIO(b""),
+        )
+        with mock.patch("gemini_web2api.gemini.urllib.request.urlopen", side_effect=err500) as urlopen:
+            with self.assertRaises(UpstreamError) as ctx:
+                generate("hi", 1, 4, session=sess)
+            self.assertNotIsInstance(ctx.exception, UpstreamAuthError)
+            self.assertNotIsInstance(ctx.exception, UpstreamRateLimited)
+            self.assertEqual(urlopen.call_count, 2)
+
+    def test_generate_stream_fallback_forwards_session_and_callback(self):
+        sess = self._make_session()
+        cb = mock.MagicMock()
+        with mock.patch("gemini_web2api.gemini.HAS_HTTPX", False), \
+             mock.patch("gemini_web2api.gemini.generate", return_value="streamed") as gen:
+            chunks = list(generate_stream("hi", 1, 4, session=sess, on_set_cookie=cb))
+
+        self.assertEqual(chunks, ["streamed"])
+        gen.assert_called_once_with(
+            "hi",
+            1,
+            4,
+            None,
+            None,
+            session=sess,
+            on_set_cookie=cb,
+        )
 
 
 if __name__ == "__main__":
