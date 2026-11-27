@@ -1,17 +1,134 @@
 """HTTP server: OpenAI-compatible API endpoints."""
 import json
+import threading
 import time
 import uuid
 import re
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
-from .config import CONFIG
+from .accounts import AccountPool, NoAccountAvailable
+from .config import CONFIG, validate_multi_account_config
+from .cookiesrc import AuthError, CdpCookieSource, FileCookieSource
 from .models import MODELS, resolve_model
-from .gemini import generate, generate_stream, log
+from .gemini import (
+    UpstreamAuthError,
+    UpstreamRateLimited,
+    generate,
+    generate_stream,
+    log,
+)
+from .session import AccountSession, EmailMismatch
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
+
+_STREAM_DONE = object()
+
+
+class MultiAccountRuntime:
+    """Holds the account pool, per-account sessions, and background refresh loop."""
+
+    def __init__(
+        self,
+        pool: AccountPool,
+        sessions: dict[str, AccountSession],
+        *,
+        max_failover: int = 1,
+        refresh_sec: float = 300.0,
+        cookie_source_label: str = "cdp",
+    ) -> None:
+        self.pool = pool
+        self.sessions = dict(sessions)
+        self.max_failover = max(0, int(max_failover))
+        self.refresh_sec = float(refresh_sec)
+        self.cookie_source_label = cookie_source_label
+        self._stop_event = threading.Event()
+        self._refresh_thread: threading.Thread | None = None
+
+    @classmethod
+    def from_config(cls, cfg: dict, *, accounts=None) -> "MultiAccountRuntime":
+        if accounts is None:
+            accounts = validate_multi_account_config(cfg)
+        if not accounts:
+            raise ValueError("accounts must be configured for multi-account mode")
+
+        refresh_sec = float(cfg.get("cookie_refresh_sec", 300))
+        source_kind = cfg.get("cookie_source", "file")
+        if source_kind == "cdp":
+            cdp_url = cfg.get("cdp_url") or "http://127.0.0.1:19222"
+            cookie_source = CdpCookieSource(cdp_url, refresh_sec=refresh_sec)
+            label = f"cdp ({cdp_url})"
+        else:
+            cookie_file = cfg.get("cookie_file") or ""
+            cookie_source = FileCookieSource(cookie_file)
+            label = f"file ({cookie_file or 'unset'})"
+
+        pool = AccountPool(
+            accounts,
+            max_concurrency=int(cfg.get("account_max_concurrency", 2)),
+            cooldown_sec=float(cfg.get("account_cooldown_sec", 60)),
+            acquire_timeout_sec=float(cfg.get("acquire_timeout_sec", 120)),
+        )
+        sessions = {
+            acct.email: AccountSession(acct, cookie_source, max_age_sec=refresh_sec)
+            for acct in accounts
+        }
+        return cls(
+            pool,
+            sessions,
+            max_failover=int(cfg.get("max_failover", 1)),
+            refresh_sec=refresh_sec,
+            cookie_source_label=label,
+        )
+
+    def _refresh_loop(self) -> None:
+        interval = max(0.1, self.refresh_sec)
+        while not self._stop_event.wait(interval):
+            self.refresh_once()
+
+    def start_refresh_thread(self) -> None:
+        if self._refresh_thread is not None and self._refresh_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._refresh_thread = threading.Thread(
+            target=self._refresh_loop,
+            name="gemini-account-refresh",
+            daemon=True,
+        )
+        self._refresh_thread.start()
+
+    def refresh_once(self) -> None:
+        status_by_email = {row["email"]: row["status"] for row in self.pool.snapshot()}
+        for email, sess in self.sessions.items():
+            current_status = status_by_email.get(email)
+            try:
+                sess.info(force=True)
+            except EmailMismatch as e:
+                self.pool.mark_invalid(email, str(e))
+                log(f"Account refresh mismatch for {email}: {e}")
+            except Exception as e:
+                log(f"Account refresh warning for {email}: {type(e).__name__}")
+            else:
+                if current_status == "invalid":
+                    self.pool.mark_ok(email)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._refresh_thread is not None and self._refresh_thread.is_alive():
+            self._refresh_thread.join(timeout=5)
+
+
+def _format_account_state(rt: MultiAccountRuntime, email: str) -> str:
+    for row in rt.pool.snapshot():
+        if row["email"] == email:
+            parts = [f"{email}: status={row['status']}"]
+            if row["status"] == "cooldown":
+                parts.append(f"cooldown_remaining={row['cooldown_remaining_sec']}s")
+            if row.get("last_error"):
+                parts.append(f"last_error={row['last_error']}")
+            return " ".join(parts)
+    return f"{email}: unavailable"
 
 
 def _usage(prompt: str, text: str) -> dict:
@@ -20,7 +137,7 @@ def _usage(prompt: str, text: str) -> dict:
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
-def _upload_images(images: list) -> list:
+def _upload_images(images: list, *, session=None) -> list:
     """Upload images and return list of file references. Returns None if no images."""
     if not images:
         return None
@@ -36,8 +153,13 @@ def _upload_images(images: list) -> list:
             raise RuntimeError("image fetch failed")
         mime = detect_image_mime(data, mime or "image/png")
         try:
-            ref = upload_image(data, "image.png", mime or "image/png")
+            if session is not None:
+                ref = upload_image(data, "image.png", mime or "image/png", session=session)
+            else:
+                ref = upload_image(data, "image.png", mime or "image/png")
             file_refs.append(ref)
+        except (UpstreamAuthError, UpstreamRateLimited):
+            raise
         except Exception as e:
             raise RuntimeError(f"image upload failed: {e}") from e
     return file_refs if file_refs else None
@@ -48,21 +170,205 @@ class GeminiHandler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0] if self.client_address else "-"
         log(f"{client_ip} {fmt % args}")
 
-    def send_json(self, data, status=200):
+    def send_json(self, data, status=200, extra_headers: dict | None = None):
         body = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _start_sse(self):
+    def _start_sse(self, extra_headers: dict | None = None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Access-Control-Allow-Origin", "*")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
+
+    def _extract_pin(self, req: dict) -> str | None:
+        body_pin = req.pop("account", None)
+        if isinstance(body_pin, str) and body_pin.strip():
+            return body_pin.strip()
+        hdr_pin = self.headers.get("X-Gemini-Account")
+        if isinstance(hdr_pin, str) and hdr_pin.strip():
+            return hdr_pin.strip()
+        return None
+
+    def _send_pinned_unavailable(self, rt: MultiAccountRuntime, email: str) -> None:
+        state = _format_account_state(rt, email)
+        self.send_json(
+            {"error": {"code": "no_account_available", "message": f"pinned account unavailable: {state}"}},
+            503,
+        )
+
+    def _execute_pooled(self, pin: str | None, action):
+        rt: MultiAccountRuntime = self.server.runtime
+        excluded: set[str] = set()
+        attempts = 1 if pin else 1 + rt.max_failover
+        last_err: Exception | None = None
+
+        for _ in range(attempts):
+            try:
+                lease_cm = rt.pool.lease(pin=pin, exclude=frozenset(excluded))
+            except ValueError as e:
+                self.send_json({"error": {"code": "invalid_request", "message": str(e)}}, 400)
+                return None
+            except NoAccountAvailable as e:
+                self.send_json({"error": {"code": "no_account_available", "message": str(e)}}, 503)
+                return None
+
+            with lease_cm as lease:
+                email = lease.account.email
+                sess = rt.sessions[email]
+                try:
+                    sinfo = sess.info()
+                    result = action(sinfo, sess.merge_set_cookies)
+                    return result, email
+                except EmailMismatch as e:
+                    lease.fail("auth", str(e))
+                    excluded.add(email)
+                    last_err = e
+                    if pin:
+                        self._send_pinned_unavailable(rt, email)
+                        return None
+                    continue
+                except (AuthError, UpstreamAuthError) as e:
+                    try:
+                        sinfo = sess.info(force=True)
+                        result = action(sinfo, sess.merge_set_cookies)
+                        return result, email
+                    except (EmailMismatch, AuthError, UpstreamAuthError) as e2:
+                        lease.fail("auth", str(e2))
+                        excluded.add(email)
+                        last_err = e2
+                        if pin:
+                            self._send_pinned_unavailable(rt, email)
+                            return None
+                        continue
+                    except UpstreamRateLimited as e2:
+                        lease.fail("rate", str(e2))
+                        excluded.add(email)
+                        last_err = e2
+                        if pin:
+                            self._send_pinned_unavailable(rt, email)
+                            return None
+                        continue
+                    except Exception as e2:
+                        lease.fail("upstream", str(e2))
+                        self.send_json({"error": {"message": f"upstream error: {e2}"}}, 502)
+                        return None
+                except UpstreamRateLimited as e:
+                    lease.fail("rate", str(e))
+                    excluded.add(email)
+                    last_err = e
+                    if pin:
+                        self._send_pinned_unavailable(rt, email)
+                        return None
+                    continue
+                except Exception as e:
+                    lease.fail("upstream", str(e))
+                    self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                    return None
+
+        self.send_json({"error": {"message": f"upstream error: {last_err}"}}, 502)
+        return None
+
+    def _stream_pooled(self, pin: str | None, make_stream, emit_stream):
+        rt: MultiAccountRuntime = self.server.runtime
+        excluded: set[str] = set()
+        attempts = 1 if pin else 1 + rt.max_failover
+        last_err: Exception | None = None
+
+        for _ in range(attempts):
+            try:
+                lease_cm = rt.pool.lease(pin=pin, exclude=frozenset(excluded))
+            except ValueError as e:
+                self.send_json({"error": {"code": "invalid_request", "message": str(e)}}, 400)
+                return
+            except NoAccountAvailable as e:
+                self.send_json({"error": {"code": "no_account_available", "message": str(e)}}, 503)
+                return
+
+            with lease_cm as lease:
+                email = lease.account.email
+                sess = rt.sessions[email]
+
+                def _prime(force: bool = False):
+                    sinfo = sess.info(force=force)
+                    gen = make_stream(sinfo, sess.merge_set_cookies)
+                    first_delta = next(gen, _STREAM_DONE)
+                    return first_delta, gen
+
+                try:
+                    first_delta, gen = _prime(force=False)
+                except EmailMismatch as e:
+                    lease.fail("auth", str(e))
+                    excluded.add(email)
+                    last_err = e
+                    if pin:
+                        self._send_pinned_unavailable(rt, email)
+                        return
+                    continue
+                except (AuthError, UpstreamAuthError) as e:
+                    try:
+                        first_delta, gen = _prime(force=True)
+                    except (EmailMismatch, AuthError, UpstreamAuthError) as e2:
+                        lease.fail("auth", str(e2))
+                        excluded.add(email)
+                        last_err = e2
+                        if pin:
+                            self._send_pinned_unavailable(rt, email)
+                            return
+                        continue
+                    except UpstreamRateLimited as e2:
+                        lease.fail("rate", str(e2))
+                        excluded.add(email)
+                        last_err = e2
+                        if pin:
+                            self._send_pinned_unavailable(rt, email)
+                            return
+                        continue
+                    except Exception as e2:
+                        lease.fail("upstream", str(e2))
+                        self.send_json({"error": {"message": f"upstream error: {e2}"}}, 502)
+                        return
+                except UpstreamRateLimited as e:
+                    lease.fail("rate", str(e))
+                    excluded.add(email)
+                    last_err = e
+                    if pin:
+                        self._send_pinned_unavailable(rt, email)
+                        return
+                    continue
+                except Exception as e:
+                    lease.fail("upstream", str(e))
+                    self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                    return
+
+                try:
+                    self._start_sse(extra_headers={"X-Gemini-Account": email})
+                    emit_stream(first_delta, gen)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except UpstreamRateLimited as e:
+                    lease.fail("rate", str(e))
+                    log(f"Stream error: {e}")
+                except (EmailMismatch, AuthError, UpstreamAuthError) as e:
+                    lease.fail("auth", str(e))
+                    log(f"Stream error: {e}")
+                except Exception as e:
+                    lease.fail("upstream", str(e))
+                    log(f"Stream error: {e}")
+                return
+
+        self.send_json({"error": {"message": f"upstream error: {last_err}"}}, 502)
 
     def _parse_body(self, body: bytes) -> dict:
         try:
@@ -124,10 +430,24 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            path_no_query = self.path.split("?", 1)[0]
+            rt = getattr(self.server, "runtime", None)
+            if path_no_query == "/healthz":
+                if rt is None:
+                    self.send_json({"ok": True}, 200)
+                else:
+                    n = sum(1 for row in rt.pool.snapshot() if row["status"] == "ok")
+                    self.send_json({"ok": n >= 1, "accounts_ok": n}, 200 if n >= 1 else 503)
+                return
             if self.path.startswith("/v1") and not self._authorized():
                 self.send_json({"error": {"message": "invalid api key"}}, 401)
                 return
-            if self.path == "/v1/models":
+            if path_no_query == "/v1/accounts":
+                if rt is None:
+                    self.send_json({"error": "not found"}, 404)
+                else:
+                    self.send_json({"object": "list", "data": rt.pool.snapshot()}, 200)
+            elif self.path == "/v1/models":
                 self.send_json({"object": "list", "data": [
                     {"id": n, "object": "model", "created": 1700000000,
                      "owned_by": "google", "description": c["desc"]}
@@ -178,6 +498,8 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if req is None:
             self.send_json({"error": {"message": "invalid JSON"}}, 400)
             return
+        rt = getattr(self.server, "runtime", None)
+        pin = self._extract_pin(req) if rt is not None else None
         model_name, model_id, think_mode, err, extra_fields = resolve_model(
             req.get("model", CONFIG["default_model"]))
         if err:
@@ -193,49 +515,116 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         stream = req.get("stream", False)
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-        try:
-            file_refs = _upload_images(images)
-        except RuntimeError as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-            return
+        extra_headers = None
 
-        if stream and (not tools or tool_choice == "none"):
-            try:
-                self._start_sse()
-                first_chunk = {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"role": "assistant"},
-                        "finish_reason": None,
-                    }],
-                }
-                self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
-                self.wfile.flush()
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
-                    chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                             "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+        if rt is not None:
+            if stream and (not tools or tool_choice == "none"):
+                def _make_chat_stream(sinfo, on_set_cookie):
+                    file_refs = _upload_images(images, session=sinfo)
+                    return generate_stream(
+                        prompt,
+                        model_id,
+                        think_mode,
+                        file_refs,
+                        extra_fields,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                    )
+
+                def _emit_chat_stream(first_delta, gen):
+                    first_chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant"},
+                            "finish_reason": None,
+                        }],
+                    }
+                    self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
                     self.wfile.flush()
-                end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                       "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
-                self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception as e:
-                log(f"Stream error: {e}")
-            return
+                    if first_delta is not _STREAM_DONE:
+                        chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                                 "model": model_name, "choices": [{"index": 0, "delta": {"content": first_delta}, "finish_reason": None}]}
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+                        for delta in gen:
+                            chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                                     "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
+                            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                            self.wfile.flush()
+                    end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                           "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                    self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
 
-        try:
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-            return
+                self._stream_pooled(pin, _make_chat_stream, _emit_chat_stream)
+                return
+
+            def _run_chat(sinfo, on_set_cookie):
+                file_refs = _upload_images(images, session=sinfo)
+                return generate(
+                    prompt,
+                    model_id,
+                    think_mode,
+                    file_refs,
+                    extra_fields,
+                    session=sinfo,
+                    on_set_cookie=on_set_cookie,
+                )
+
+            pooled = self._execute_pooled(pin, _run_chat)
+            if pooled is None:
+                return
+            text, account_email = pooled
+            extra_headers = {"X-Gemini-Account": account_email}
+        else:
+            try:
+                file_refs = _upload_images(images)
+            except RuntimeError as e:
+                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                return
+
+            if stream and (not tools or tool_choice == "none"):
+                try:
+                    self._start_sse()
+                    first_chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant"},
+                            "finish_reason": None,
+                        }],
+                    }
+                    self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
+                    self.wfile.flush()
+                    for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                        chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                                 "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+                    end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                           "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                    self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception as e:
+                    log(f"Stream error: {e}")
+                return
+
+            try:
+                text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+            except Exception as e:
+                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                return
 
         tool_calls = None
         if tools and text and tool_choice != "none":
@@ -246,7 +635,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         finish = "tool_calls" if tool_calls else "stop"
 
         if stream:
-            self._start_sse()
+            self._start_sse(extra_headers=extra_headers)
             chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
                      "model": model_name, "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
             self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
@@ -259,7 +648,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
                 "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
                           "total_tokens": (len(prompt)+len(text or ""))//4},
-            })
+            }, extra_headers=extra_headers)
 
     # ─── /v1/responses (Codex CLI) ───────────────────────────────────────────
 
@@ -268,6 +657,8 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if req is None:
             self.send_json({"error": {"message": "invalid JSON"}}, 400)
             return
+        rt = getattr(self.server, "runtime", None)
+        pin = self._extract_pin(req) if rt is not None else None
         model_name, model_id, think_mode, err, extra_fields = resolve_model(
             req.get("model", CONFIG["default_model"]))
         if err:
@@ -323,12 +714,32 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.send_json({"error": {"message": "empty input"}}, 400)
             return
 
-        try:
-            file_refs = _upload_images(images)
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-            return
+        extra_headers = None
+        if rt is not None:
+            def _run_responses(sinfo, on_set_cookie):
+                file_refs = _upload_images(images, session=sinfo)
+                return generate(
+                    prompt,
+                    model_id,
+                    think_mode,
+                    file_refs,
+                    extra_fields,
+                    session=sinfo,
+                    on_set_cookie=on_set_cookie,
+                )
+
+            pooled = self._execute_pooled(pin, _run_responses)
+            if pooled is None:
+                return
+            text, account_email = pooled
+            extra_headers = {"X-Gemini-Account": account_email}
+        else:
+            try:
+                file_refs = _upload_images(images)
+                text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+            except Exception as e:
+                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                return
 
         tool_calls = None
         if tools and text and tool_choice != "none":
@@ -346,7 +757,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                            "content": [{"type": "output_text", "text": text or "", "annotations": []}]})
 
         if req.get("stream"):
-            self._start_sse()
+            self._start_sse(extra_headers=extra_headers)
             sequence_number = 0
 
             def emit(event_type, **fields):
@@ -483,7 +894,8 @@ class GeminiHandler(BaseHTTPRequestHandler):
         else:
             self.send_json({"id": rid, "object": "response", "created_at": int(time.time()), "status": "completed",
                             "model": model_name, "output": output,
-                            "usage": {"input_tokens": len(prompt)//4, "output_tokens": len(text or "")//4, "total_tokens": (len(prompt)+len(text or ""))//4}})
+                            "usage": {"input_tokens": len(prompt)//4, "output_tokens": len(text or "")//4, "total_tokens": (len(prompt)+len(text or ""))//4}},
+                           extra_headers=extra_headers)
 
     # ─── /v1beta/models (Google Gemini CLI) ──────────────────────────────────
 
@@ -492,6 +904,8 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if req is None:
             self.send_json({"error": {"message": "invalid JSON"}}, 400)
             return
+        rt = getattr(self.server, "runtime", None)
+        pin = self._extract_pin(req) if rt is not None else None
         m = re.match(r'/v1beta/models/([^:?]+)', self.path)
         model_name = m.group(1) if m else CONFIG["default_model"]
         model_name, model_id, think_mode, err, extra_fields = resolve_model(model_name)
@@ -507,49 +921,117 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self.send_json({"error": {"message": "empty content"}}, 400)
             return
 
-        try:
-            file_refs = _upload_images(images)
-        except RuntimeError as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-            return
         log(f"Google API: model={model_name} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
+        extra_headers = None
 
-        if stream and not has_tools:
-            try:
-                self._start_sse()
-                full_text = ""
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
-                    if not delta:
-                        continue
-                    full_text += delta
-                    chunk_obj = {
-                        "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
+        if rt is not None:
+            if stream and not has_tools:
+                def _make_google_stream(sinfo, on_set_cookie):
+                    file_refs = _upload_images(images, session=sinfo)
+                    return generate_stream(
+                        prompt,
+                        model_id,
+                        think_mode,
+                        file_refs,
+                        extra_fields,
+                        session=sinfo,
+                        on_set_cookie=on_set_cookie,
+                    )
+
+                def _emit_google_stream(first_delta, gen):
+                    full_text = ""
+
+                    def _write_delta(delta):
+                        nonlocal full_text
+                        if not delta:
+                            return
+                        full_text += delta
+                        chunk_obj = {
+                            "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
+                            "modelVersion": model_name,
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+
+                    if first_delta is not _STREAM_DONE:
+                        _write_delta(first_delta)
+                        for delta in gen:
+                            _write_delta(delta)
+                    final_chunk = {
+                        "candidates": [{"finishReason": "STOP", "index": 0}],
+                        "usageMetadata": {
+                            "promptTokenCount": len(prompt) // 4,
+                            "candidatesTokenCount": len(full_text) // 4,
+                            "totalTokenCount": (len(prompt) + len(full_text)) // 4,
+                        },
                         "modelVersion": model_name,
                     }
-                    self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
                     self.wfile.flush()
-                final_chunk = {
-                    "candidates": [{"finishReason": "STOP", "index": 0}],
-                    "usageMetadata": {
-                        "promptTokenCount": len(prompt) // 4,
-                        "candidatesTokenCount": len(full_text) // 4,
-                        "totalTokenCount": (len(prompt) + len(full_text)) // 4,
-                    },
-                    "modelVersion": model_name,
-                }
-                self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception as e:
-                log(f"Google stream error: {e}")
-            return
 
-        try:
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-            return
+                self._stream_pooled(pin, _make_google_stream, _emit_google_stream)
+                return
+
+            def _run_google(sinfo, on_set_cookie):
+                file_refs = _upload_images(images, session=sinfo)
+                return generate(
+                    prompt,
+                    model_id,
+                    think_mode,
+                    file_refs,
+                    extra_fields,
+                    session=sinfo,
+                    on_set_cookie=on_set_cookie,
+                )
+
+            pooled = self._execute_pooled(pin, _run_google)
+            if pooled is None:
+                return
+            text, account_email = pooled
+            extra_headers = {"X-Gemini-Account": account_email}
+        else:
+            try:
+                file_refs = _upload_images(images)
+            except RuntimeError as e:
+                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                return
+
+            if stream and not has_tools:
+                try:
+                    self._start_sse()
+                    full_text = ""
+                    for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                        if not delta:
+                            continue
+                        full_text += delta
+                        chunk_obj = {
+                            "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
+                            "modelVersion": model_name,
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+                    final_chunk = {
+                        "candidates": [{"finishReason": "STOP", "index": 0}],
+                        "usageMetadata": {
+                            "promptTokenCount": len(prompt) // 4,
+                            "candidatesTokenCount": len(full_text) // 4,
+                            "totalTokenCount": (len(prompt) + len(full_text)) // 4,
+                        },
+                        "modelVersion": model_name,
+                    }
+                    self.wfile.write(f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception as e:
+                    log(f"Google stream error: {e}")
+                return
+
+            try:
+                text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+            except Exception as e:
+                self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+                return
 
         if not text:
             log("Warning: empty response from Gemini")
@@ -584,13 +1066,17 @@ class GeminiHandler(BaseHTTPRequestHandler):
         }
 
         if stream:
-            self._start_sse()
+            self._start_sse(extra_headers=extra_headers)
             self.wfile.write(f"data: {json.dumps(response_obj, ensure_ascii=False)}\n\n".encode())
             self.wfile.flush()
         else:
-            self.send_json(response_obj)
+            self.send_json(response_obj, extra_headers=extra_headers)
 
 
 class ThreadedServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass, *, runtime: MultiAccountRuntime | None = None):
+        self.runtime = runtime
+        super().__init__(server_address, RequestHandlerClass)

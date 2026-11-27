@@ -1,6 +1,8 @@
 """Multimodal: Scotty resumable upload for Gemini image input."""
 import json
 import base64
+import threading
+import urllib.error
 import urllib.request
 import urllib.parse
 import time
@@ -9,30 +11,62 @@ import re
 from urllib.parse import urlparse
 
 from .config import CONFIG
-from .gemini import load_cookie, make_sapisidhash, _get_ssl_ctx, log
+from .gemini import (
+    UpstreamAuthError,
+    UpstreamRateLimited,
+    load_cookie,
+    make_sapisidhash,
+    _get_ssl_ctx,
+    log,
+)
 
 
-def _get_page_tokens() -> dict:
+def _urlopen(req: urllib.request.Request, timeout: int):
+    ctx = _get_ssl_ctx()
+    proxy = CONFIG.get("proxy")
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, context=ctx, timeout=timeout)
+
+
+def _urlopen_classified(req: urllib.request.Request, timeout: int):
+    try:
+        return _urlopen(req, timeout)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise UpstreamAuthError(f"HTTP {e.code}") from e
+        if e.code == 429:
+            raise UpstreamRateLimited("HTTP 429") from e
+        raise
+
+
+def _get_page_tokens(session=None) -> dict:
     """Fetch WIZ_global_data tokens from Gemini page (Push-ID, X-Client-Pctx)."""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
-    cookie_str, sapisid = load_cookie()
+    if session is not None:
+        u = session.account.u_index
+        prefix = f"/u/{u}" if u > 0 else ""
+        url = f"https://gemini.google.com{prefix}/app"
+        cookie_str = session.cookie_header
+        sapisid = session.sapisid
+        if u > 0:
+            headers["X-Goog-AuthUser"] = str(u)
+    else:
+        url = "https://gemini.google.com/app"
+        cookie_str, sapisid = load_cookie()
     if cookie_str:
         headers["Cookie"] = cookie_str
     if sapisid:
         headers["Authorization"] = make_sapisidhash(sapisid)
     try:
-        req = urllib.request.Request("https://gemini.google.com/app", headers=headers)
-        proxy = CONFIG.get("proxy")
-        if proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                urllib.request.HTTPSHandler(context=_get_ssl_ctx()),
-            )
-            resp = opener.open(req, timeout=30)
-        else:
-            resp = urllib.request.urlopen(req, context=_get_ssl_ctx(), timeout=30)
+        req = urllib.request.Request(url, headers=headers)
+        resp = _urlopen(req, timeout=30)
         html = resp.read().decode()
         tokens = {}
         for key, pattern in [
@@ -50,14 +84,26 @@ def _get_page_tokens() -> dict:
 
 
 _page_tokens_cache = {"tokens": {}, "ts": 0}
+_session_page_tokens_lock = threading.Lock()
+_session_page_tokens_cache: dict[tuple[str, int], dict] = {}
 
 
-def _cached_page_tokens() -> dict:
+def _cached_page_tokens(session=None) -> dict:
     now = time.time()
-    if now - _page_tokens_cache["ts"] > 600:
-        _page_tokens_cache["tokens"] = _get_page_tokens()
-        _page_tokens_cache["ts"] = now
-    return _page_tokens_cache["tokens"]
+    if session is None:
+        if now - _page_tokens_cache["ts"] > 600:
+            _page_tokens_cache["tokens"] = _get_page_tokens()
+            _page_tokens_cache["ts"] = now
+        return _page_tokens_cache["tokens"]
+
+    key = (session.account.email, session.account.u_index)
+    with _session_page_tokens_lock:
+        entry = _session_page_tokens_cache.get(key)
+        if entry is None or now - entry["ts"] > 600:
+            tokens = _get_page_tokens(session=session)
+            entry = {"tokens": tokens, "ts": now}
+            _session_page_tokens_cache[key] = entry
+        return entry["tokens"]
 
 
 def detect_image_mime(image_bytes: bytes, fallback: str = "image/png") -> str:
@@ -85,15 +131,17 @@ def detect_image_mime(image_bytes: bytes, fallback: str = "image/png") -> str:
     return fallback
 
 
-def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str = "image/png") -> str:
+def upload_image(
+    image_bytes: bytes,
+    filename: str = "image.png",
+    mime_type: str = "image/png",
+    *,
+    session=None,
+) -> str:
     """Upload image via Scotty resumable upload. Returns file reference path."""
-    tokens = _cached_page_tokens()
+    tokens = _cached_page_tokens(session=session)
     push_id = tokens.get("push_id", "feeds/mcudyrk2a4khkz")
     pctx = tokens.get("pctx", "CgcSBWjK7pYx")
-
-    cookie_str, sapisid = load_cookie()
-    ctx = _get_ssl_ctx()
-    proxy = CONFIG.get("proxy")
 
     # Step 1: Initiate resumable upload
     start_headers = {
@@ -107,6 +155,13 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
         "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
+    if session is not None:
+        cookie_str = session.cookie_header
+        sapisid = session.sapisid
+        if session.account.u_index > 0:
+            start_headers["X-Goog-AuthUser"] = str(session.account.u_index)
+    else:
+        cookie_str, sapisid = load_cookie()
     if cookie_str:
         start_headers["Cookie"] = cookie_str
     if sapisid:
@@ -114,15 +169,7 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
 
     start_url = "https://content-push.googleapis.com/upload/"
     req = urllib.request.Request(start_url, data=b"", headers=start_headers, method="POST")
-
-    if proxy:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-            urllib.request.HTTPSHandler(context=ctx)
-        )
-        resp = opener.open(req, timeout=30)
-    else:
-        resp = urllib.request.urlopen(req, context=ctx, timeout=30)
+    resp = _urlopen_classified(req, timeout=30)
 
     upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
     if not upload_url:
@@ -139,10 +186,7 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
     }
 
     req2 = urllib.request.Request(upload_url, data=image_bytes, headers=upload_headers, method="POST")
-    if proxy:
-        resp2 = opener.open(req2, timeout=60)
-    else:
-        resp2 = urllib.request.urlopen(req2, context=ctx, timeout=60)
+    resp2 = _urlopen_classified(req2, timeout=60)
 
     file_ref = resp2.read().decode().strip()
     if not file_ref or not file_ref.startswith("/"):

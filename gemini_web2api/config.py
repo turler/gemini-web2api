@@ -1,6 +1,9 @@
 """Configuration management."""
 import json
 import os
+import sys
+
+from .accounts import parse_accounts
 
 DEFAULT_CONFIG = {
     "port": 8081,
@@ -17,9 +20,64 @@ DEFAULT_CONFIG = {
     "proxy": None,
     "api_keys": [],
     "temporary_chats": False,
+    "accounts": None,
+    "cookie_source": "file",
+    "cdp_url": "http://127.0.0.1:19222",
+    "account_max_concurrency": 2,
+    "account_cooldown_sec": 60,
+    "cookie_refresh_sec": 300,
+    "acquire_timeout_sec": 120,
+    "max_failover": 1,
 }
 
 CONFIG = dict(DEFAULT_CONFIG)
+
+
+def _default_warn(msg: str) -> None:
+    sys.stderr.write(f"Warning: {msg}\n")
+    sys.stderr.flush()
+
+
+def validate_multi_account_config(
+    cfg: dict,
+    *,
+    warn=None,
+) -> list | None:
+    """Return None when accounts is unset (single-account mode).
+
+    When accounts is set:
+      - validates cookie_source in {"cdp", "file"} (else ValueError)
+      - parses cfg["accounts"] via accounts.parse_accounts (raises ValueError on invalid/forbidden)
+      - if auth_user, xsrf_token, or non-default gemini_bl is set, emits ONE warning via warn
+      - returns parsed list[Account].
+    """
+    accounts_spec = cfg.get("accounts")
+    if accounts_spec is None:
+        return None
+
+    cookie_source = cfg.get("cookie_source", "file")
+    if cookie_source not in {"cdp", "file"}:
+        raise ValueError(
+            f"invalid cookie_source: {cookie_source!r} (expected 'file' or 'cdp')"
+        )
+
+    parsed = parse_accounts(accounts_spec)
+
+    ignored = []
+    if cfg.get("auth_user") not in (None, ""):
+        ignored.append("auth_user")
+    if cfg.get("xsrf_token") not in (None, ""):
+        ignored.append("xsrf_token")
+    gemini_bl = cfg.get("gemini_bl")
+    if gemini_bl is not None and gemini_bl != DEFAULT_CONFIG["gemini_bl"]:
+        ignored.append("gemini_bl")
+    if ignored:
+        emit = warn or _default_warn
+        emit(
+            "Multi-account mode ignores legacy config keys: " + ", ".join(ignored)
+        )
+
+    return parsed
 
 
 def load_config(path: str = None):

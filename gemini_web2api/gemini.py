@@ -3,6 +3,7 @@ import json
 import time
 import uuid
 import re
+import urllib.error
 import urllib.request
 import urllib.parse
 import ssl
@@ -13,9 +14,53 @@ try:
     import httpx
     HAS_HTTPX = True
 except ImportError:
+    httpx = None
     HAS_HTTPX = False
 
 from .config import CONFIG
+
+
+class UpstreamError(RuntimeError):
+    """Generic Gemini upstream failure."""
+
+
+class UpstreamAuthError(UpstreamError):
+    """HTTP 401/403 or redirect to accounts.google.com."""
+
+
+class UpstreamRateLimited(UpstreamError):
+    """HTTP 429 or BardErrorInfo response."""
+
+
+def _classify_http_status(status: int) -> UpstreamError:
+    if status in (401, 403):
+        return UpstreamAuthError(f"HTTP {status}")
+    if status == 429:
+        return UpstreamRateLimited("HTTP 429")
+    return UpstreamError(f"HTTP {status}")
+
+
+def _check_final_url(url) -> None:
+    if isinstance(url, str) and urllib.parse.urlparse(url).hostname == "accounts.google.com":
+        raise UpstreamAuthError("redirected to accounts.google.com")
+
+
+def _extract_set_cookies(headers, *, httpx_mode: bool = False) -> list[str]:
+    if headers is None:
+        return []
+    if httpx_mode:
+        get_list = getattr(headers, "get_list", None)
+        if callable(get_list):
+            sc = get_list("set-cookie")
+            return list(sc) if isinstance(sc, (list, tuple)) else []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        sc = get_all("Set-Cookie")
+        return list(sc) if isinstance(sc, (list, tuple)) else []
+    if isinstance(headers, dict):
+        val = headers.get("Set-Cookie") or headers.get("set-cookie")
+        return [val] if val else []
+    return []
 
 _ssl_ctx = None
 _cookie_cache = {"str": "", "sapisid": None, "mtime": 0}
@@ -77,16 +122,18 @@ def make_sapisidhash(sapisid: str) -> str:
     return f"SAPISIDHASH {ts}_{h}"
 
 
-def _account_prefix() -> str:
+def _account_prefix(session=None) -> str:
     """Return the Gemini account path prefix for non-default Google accounts."""
+    if session is not None:
+        return f"/u/{session.account.u_index}" if session.account.u_index > 0 else ""
     auth_user = CONFIG.get("auth_user")
     if auth_user is None or auth_user == "":
         return ""
     return f"/u/{auth_user}"
 
 
-def _build_headers() -> dict:
-    account_prefix = _account_prefix()
+def _build_headers(session=None) -> dict:
+    account_prefix = _account_prefix(session)
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "Origin": "https://gemini.google.com",
@@ -94,9 +141,15 @@ def _build_headers() -> dict:
         "X-Same-Domain": "1",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
-    if account_prefix:
-        headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
-    cookie_str, sapisid = load_cookie()
+    if session is not None:
+        if session.account.u_index > 0:
+            headers["X-Goog-AuthUser"] = str(session.account.u_index)
+        cookie_str = session.cookie_header
+        sapisid = session.sapisid
+    else:
+        if account_prefix:
+            headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
+        cookie_str, sapisid = load_cookie()
     if cookie_str:
         headers["Cookie"] = cookie_str
     if sapisid:
@@ -114,7 +167,15 @@ def _apply_chat_persistence_flags(inner: list) -> None:
         inner[41] = [2]
 
 
-def _build_payload(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None) -> str:
+def _build_payload(
+    prompt: str,
+    model_id: int,
+    think_mode: int,
+    file_refs: list = None,
+    extra_fields: dict = None,
+    *,
+    session=None,
+) -> str:
     inner = [None] * 102
     if file_refs:
         refs = [[None, None, ref] for ref in file_refs]
@@ -142,18 +203,20 @@ def _build_payload(prompt: str, model_id: int, think_mode: int, file_refs: list 
             inner[k] = v
     outer = [None, json.dumps(inner)]
     params = {"f.req": json.dumps(outer)}
-    if CONFIG.get("xsrf_token"):
-        params["at"] = CONFIG["xsrf_token"]
+    xsrf = session.xsrf if session is not None else CONFIG.get("xsrf_token")
+    if xsrf:
+        params["at"] = xsrf
     return urllib.parse.urlencode(params)
 
 
-def _get_url() -> str:
+def _get_url(session=None) -> str:
     reqid = int(time.time()) % 1000000
-    account_prefix = _account_prefix()
+    account_prefix = _account_prefix(session)
+    bl = session.bl if session is not None else CONFIG["gemini_bl"]
     return (
         f"https://gemini.google.com{account_prefix}/_/BardChatUi/data/"
         "assistant.lamda.BardFrontendService/StreamGenerate"
-        f"?bl={CONFIG['gemini_bl']}&hl=en&_reqid={reqid}&rt=c"
+        f"?bl={bl}&hl=en&_reqid={reqid}&rt=c"
     )
 
 
@@ -193,7 +256,9 @@ def extract_response_text(raw: str) -> str:
     """Parse full response to get final text."""
     bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
     if bard_err:
-        raise RuntimeError(f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]")
+        raise UpstreamRateLimited(
+            f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]"
+        )
     last_text = ""
     for line in raw.split("\n"):
         for t in _extract_texts_from_line(line):
@@ -202,16 +267,29 @@ def extract_response_text(raw: str) -> str:
     return clean_text(last_text)
 
 
-def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None) -> str:
+def generate(
+    prompt: str,
+    model_id: int,
+    think_mode: int,
+    file_refs: list = None,
+    extra_fields: dict = None,
+    *,
+    session=None,
+    on_set_cookie=None,
+) -> str:
     """Non-streaming generation with retry."""
-    body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields).encode()
-    url = _get_url()
-    headers = _build_headers()
+    body = _build_payload(
+        prompt, model_id, think_mode, file_refs, extra_fields, session=session
+    ).encode()
+    url = _get_url(session)
+    headers = _build_headers(session)
     ctx = _get_ssl_ctx()
     proxy = CONFIG.get("proxy")
 
     last_err = None
-    for attempt in range(CONFIG["retry_attempts"]):
+    last_cause = None
+    attempts = max(1, int(CONFIG["retry_attempts"]))
+    for attempt in range(attempts):
         try:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             if proxy:
@@ -222,42 +300,86 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
                 resp = opener.open(req, timeout=CONFIG["request_timeout_sec"])
             else:
                 resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
+            _check_final_url(resp.geturl() if hasattr(resp, "geturl") else None)
+            sc = _extract_set_cookies(getattr(resp, "headers", None))
+            if on_set_cookie and sc:
+                on_set_cookie(sc)
             raw = resp.read().decode("utf-8", errors="replace")
             return extract_response_text(raw)
+        except (UpstreamAuthError, UpstreamRateLimited):
+            raise
+        except urllib.error.HTTPError as e:
+            classified = _classify_http_status(e.code)
+            if isinstance(classified, (UpstreamAuthError, UpstreamRateLimited)):
+                raise classified from e
+            last_err = classified
+            last_cause = e
         except Exception as e:
             last_err = e
-            if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
-    raise last_err
+            last_cause = e
+        if attempt < attempts - 1:
+            log(f"Retry {attempt+1}/{attempts}: {last_err}")
+            time.sleep(CONFIG["retry_delay_sec"])
+    if isinstance(last_err, UpstreamError):
+        raise last_err from last_cause
+    raise UpstreamError(str(last_err)) from last_err
 
 
-def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None):
+def generate_stream(
+    prompt: str,
+    model_id: int,
+    think_mode: int,
+    file_refs: list = None,
+    extra_fields: dict = None,
+    *,
+    session=None,
+    on_set_cookie=None,
+):
     """Streaming generation via httpx with retry on connection failure."""
     if not HAS_HTTPX:
-        text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+        text = generate(
+            prompt,
+            model_id,
+            think_mode,
+            file_refs,
+            extra_fields,
+            session=session,
+            on_set_cookie=on_set_cookie,
+        )
         if text:
             yield text
         return
 
-    body = _build_payload(prompt, model_id, think_mode, file_refs, extra_fields)
-    url = _get_url()
-    headers = _build_headers()
+    body = _build_payload(
+        prompt, model_id, think_mode, file_refs, extra_fields, session=session
+    )
+    url = _get_url(session)
+    headers = _build_headers(session)
     client = _get_httpx_client()
 
     last_err = None
+    last_cause = None
     emitted_raw_text = ""
-    for attempt in range(CONFIG["retry_attempts"]):
+    attempts = max(1, int(CONFIG["retry_attempts"]))
+    httpx_status_err = (httpx.HTTPStatusError,) if httpx is not None else ()
+    for attempt in range(attempts):
         try:
             with client.stream("POST", url, content=body, headers=headers) as resp:
+                _check_final_url(str(resp.url))
+                status_code = getattr(resp, "status_code", 200)
+                if isinstance(status_code, int) and status_code >= 400:
+                    raise _classify_http_status(status_code)
                 resp.raise_for_status()
+                sc = _extract_set_cookies(resp.headers, httpx_mode=True)
+                if on_set_cookie and sc:
+                    on_set_cookie(sc)
                 buf = ""
                 for chunk in resp.iter_text():
                     buf += chunk
                     if "BardErrorInfo" in buf:
                         bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', buf)
                         if bard_err:
-                            raise RuntimeError(
+                            raise UpstreamRateLimited(
                                 f"Gemini upstream rejected request: BardErrorInfo [{bard_err.group(1)}]"
                             )
                     while "\n" in buf:
@@ -266,15 +388,26 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
                             if t == emitted_raw_text or emitted_raw_text.startswith(t):
                                 continue
                             if not t.startswith(emitted_raw_text):
-                                raise RuntimeError("Gemini stream content changed during retry")
+                                raise UpstreamError("Gemini stream content changed during retry")
                             delta = clean_text(t[len(emitted_raw_text):], strip=False)
                             emitted_raw_text = t
                             if delta:
                                 yield delta
             return
+        except (UpstreamAuthError, UpstreamRateLimited):
+            raise
+        except httpx_status_err as e:
+            classified = _classify_http_status(e.response.status_code)
+            if isinstance(classified, (UpstreamAuthError, UpstreamRateLimited)):
+                raise classified from e
+            last_err = classified
+            last_cause = e
         except Exception as e:
             last_err = e
-            if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Stream retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
-    raise last_err
+            last_cause = e
+        if attempt < attempts - 1:
+            log(f"Stream retry {attempt+1}/{attempts}: {last_err}")
+            time.sleep(CONFIG["retry_delay_sec"])
+    if isinstance(last_err, UpstreamError):
+        raise last_err from last_cause
+    raise UpstreamError(str(last_err)) from last_err

@@ -1,0 +1,21 @@
+{
+  "port": 18630,
+  "host": "0.0.0.0",
+  "temporary_chats": true,
+  "api_keys": [
+    "CHANGE_ME"
+  ],
+  "cookie_source": "cdp",
+  "cdp_url": "http://127.0.0.1:19222",
+  "account_max_concurrency": 2,
+  "account_cooldown_sec": 60,
+  "cookie_refresh_sec": 300,
+  "acquire_timeout_sec": 120,
+  "max_failover": 1,
+  "accounts": [
+    "demo-a@gmail.com:4",
+    "demo-b@gmail.com:2",
+    "demo-c@gmail.com:6",
+    "demo-d@gmail.com:8"
+  ]
+}
