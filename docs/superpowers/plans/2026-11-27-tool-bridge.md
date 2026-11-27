@@ -1,6 +1,6 @@
 # Go Tool Bridge Implementation Plan (`g2a-toolbridge`)
 
-> **Status:** Skeleton committed — Phase 1 (S1 + S2) and Phase 2 (S2 finalization) sections follow in subsequent commits.
+> **Status:** Ready for parallel dispatch (Phase 1: Stream S1 `s1-core` || Stream S2 `s2-server` per D1; Phase 2: S2 finalization against real core after S1 merges to `main`).
 
 **Goal:** Replace the legacy ```` ```tool_call ```` / ```` ```function_call ```` prompting and regex parsing in `gemini-web2api` with a faithful Python port of the Go "tool bridge" (`ntthanh2603/gemini-web-to-api` commit `0b172b2`) across OpenAI Chat Completions (`/v1/chat/completions`), the Responses API (`/v1/responses`), and the Google native API (`/v1beta/models/{model}:generateContent` / `:streamGenerateContent`): third-person agent framing, one ```` ```json ```` code fence, rules repeated after the conversation, lenient parsing with auto-link stripping and JSON repair, recursive required-argument validation, up to 3 retry attempts on the same leased account with failure explanations, and HTTP `502` instead of fabricated or leaked tool calls. Requests without tools remain byte-identical to `main`. Stdlib only; zero new dependencies.
 
@@ -208,9 +208,9 @@ def render_google_history(req: dict) -> tuple[str, list]:
 
 | Phase | Stream | Wave | Delivers | ACs Covered | Status |
 |---|---|---|---|---|---|
-| **Phase 1 — S1** | `s1-core` (`swarm/g2a-toolbridge/s1-core`) | Wave 1 (parallel) | Complete stdlib `gemini_web2api/tool_bridge.py` + `tests/test_tool_bridge.py` covering every Go test intent and golden prompt | AC-1, AC-2 | Pending section |
-| **Phase 1 — S2** | `s2-server` (`swarm/g2a-toolbridge/s2-server`) | Wave 1 (parallel) | Server bridge wiring (Chat, Responses, Google, streaming, same-account retries, 502), `tools.py` cleanup, `README.md`, stub + server tests | AC-3..AC-11 (against stub in Wave 1) | Pending section |
-| **Phase 2** | `s2-server` -> `main` (Finalization) | Wave 2 (after S1 merges) | Merge `main` (real S1 core replaces stub), finalize & pass full server test suite against real core, AC-11 hygiene audit, 3x gate on `main` | AC-3..AC-12 (against real core) | Pending section |
+| **Phase 1 — S1** | `s1-core` (`swarm/g2a-toolbridge/s1-core`) | Wave 1 (parallel) | Complete stdlib `gemini_web2api/tool_bridge.py` + `tests/test_tool_bridge.py` covering every Go test intent and golden prompt | AC-1, AC-2 | Ready |
+| **Phase 1 — S2** | `s2-server` (`swarm/g2a-toolbridge/s2-server`) | Wave 1 (parallel) | Server bridge wiring (Chat, Responses, Google, streaming, same-account retries, 502), `tools.py` cleanup, `README.md`, stub + server tests | AC-3..AC-11 (against stub in Wave 1) | Ready |
+| **Phase 2** | `s2-server` -> `main` (Finalization) | Wave 2 (after S1 merges) | Merge `main` (real S1 core replaces stub), finalize & pass full server test suite against real core, AC-11 hygiene audit, 3x gate on `main` | AC-3..AC-12 (against real core) | Ready |
 
 ---
 
@@ -623,3 +623,125 @@ def render_google_history(req: dict) -> tuple[str, list]:
      env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
      ```
      -> ALL tests PASS (145 existing + all new S2 tests against stub).
+
+---
+
+## Phase 2 — S2 Finalization Against Real Core (Wave 2, After S1 Merges to `main`)
+
+- **Delivers:** Temporary S2 stub replaced cleanly by S1's real `gemini_web2api/tool_bridge.py` via `git merge main`, all server integration tests (Chat, Responses, Google, streaming, dynamic-catalog route reuse across retries, JSX/auto-link repair, 502 error bodies, non-tool byte-identical golden prompts) finalized and passing against the real bridge core, public-repo hygiene verified (AC-11), and 3 consecutive clean gate runs on `main` (AC-12).
+- **Branch / Worktree:** `swarm/g2a-toolbridge/s2-server` (`wt/s2-server`), then merged to `main`.
+- **Gate command:**
+  ```bash
+  env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
+  ```
+
+---
+
+### Task 2.1: Merge `main` (Real S1 Core) into `s2-server` & Drop Temporary Stub
+
+- **Phase:** Phase 2 (S2 Finalization)
+- **Depends on:** Phase 1 S1 merged to `main`, Phase 1 S2 (S2.5) complete
+- **Difficulty:** Easy
+- **ACs:** AC-12, D1
+- **Files:**
+  - Replace with `main` (S1 real core): `gemini_web2api/tool_bridge.py`
+  - Unchanged from `main` (S1): `tests/test_tool_bridge.py`
+- **TDD Steps:**
+  1. In `wt/s2-server`, merge `main` (which now contains S1's `gemini_web2api/tool_bridge.py` and `tests/test_tool_bridge.py`) and resolve `gemini_web2api/tool_bridge.py` in favor of `main` (real S1 core wins):
+     ```bash
+     git merge --no-commit main || true
+     git checkout --theirs gemini_web2api/tool_bridge.py
+     git add gemini_web2api/tool_bridge.py
+     git commit -m "merge(s2-server): merge main (real S1 tool_bridge core replaces D1 stub)"
+     ```
+  2. Confirm zero stub markers remain anywhere in the tree:
+     ```bash
+     ! git grep -n "TEMPORARY S2 STUB"
+     ```
+  3. Run the full suite immediately against the real core:
+     ```bash
+     env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests
+     ```
+     -> Confirm all S1 unit tests (`tests/test_tool_bridge.py`), all 145 existing tests, and all S2 server tests (`tests/test_tool_bridge_server.py`) run against real `gemini_web2api/tool_bridge.py`.
+
+---
+
+### Task 2.2: Finalize End-to-End Server Tests Against Real Core (Including Dynamic Route Reuse)
+
+- **Phase:** Phase 2 (S2 Finalization)
+- **Depends on:** 2.1
+- **Difficulty:** Medium
+- **ACs:** AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-10
+- **Files:**
+  - Modify: `tests/test_tool_bridge_server.py` (fix any stub-vs-real-core discrepancy; add dynamic-catalog retry test)
+  - Modify (only if real-core integration reveals a wiring mismatch): `gemini_web2api/server.py`
+- **Interfaces:**
+  - Verifies zero mocks on `gemini_web2api.tool_bridge` inside `tests/test_tool_bridge_server.py` — every server test exercises the real `build_prompt`, `parse_reply`, `retry_suffix`, `run_bridge`, `render_history`, `google_tools`, and `render_google_history`.
+- **TDD Steps:**
+  1. Add `test_dynamic_catalog_bridge_retry_reuses_same_account_and_route` to `tests/test_tool_bridge_server.py`:
+     - Builds a two-account `MultiAccountRuntime` in dynamic catalog mode (`acct-a@example.com`, `acct-b@example.com`) using `tests/fixtures/otAQ7b_answer.txt` (via `parse_catalog`), requests `POST /v1/chat/completions` with `"model": "gemini-4-hydrogen"`, `"reasoning_effort": "high"`, forced tool `done`, and fake `generate` capturing `(session.account.email, route, prompt)` returning `["Sure.", '{"tool_calls":[{"name":"done","arguments":{"answer":"ok","document":{"title":"T","body":"B"}}}]}']`.
+     - Asserts HTTP `200`, `response["model"] == "gemini-everyday-help"`, both attempts hit the EXACT SAME `session.account.email` AND identical `route` (`route.model.model_id == "56fdd199312815e2"`, `route.thinking == 2`), and prompt 2 contains the exact verbatim Go bridge prompt + `"Your previous reply could not be used"`.
+  2. Audit `tests/test_tool_bridge_server.py` to confirm all AC-3..AC-10 assertions run directly against real `tool_bridge.py`:
+     - AC-3 retry prompt explanations include the real `parse_reply` error messages (`expected a tool call for "done"` on attempt 2, `missing required argument "answer"` on attempt 3).
+     - AC-5 re-quoted JSX (`at="{at}"`) fails with `"the tool call is not valid JSON"` and retries with `"```json code fence"`; fenced JSX parses byte-exact; `[url](url)` and JSON-escaped `\/` links unwrap to plain URLs.
+     - AC-7 Responses API compact JSON arguments and `[Tool Result for ID ...]` prompt rendering.
+     - AC-8 Google `functionCall` dict args, `ANY` + 1 allowed forcing, `NONE` bypass, history rendering, and 502 Google error payload.
+  3. Run:
+     ```bash
+     env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest tests.test_tool_bridge tests.test_tool_bridge_server tests.test_multi_account_server tests.test_modular_sync
+     ```
+     -> PASS.
+
+---
+
+### Task 2.3: Hygiene Audit (AC-11), Scope Check (AC-10) & 3x Gate on `main` (AC-12)
+
+- **Phase:** Phase 2 (S2 Finalization -> `main`)
+- **Depends on:** 2.2
+- **Difficulty:** Easy
+- **ACs:** AC-10, AC-11, AC-12
+- **Files:** Read-only verification on `s2-server` and `main` (after S2 merges to `main`).
+- **Verification Steps:**
+  1. Confirm zero stub markers remain:
+     ```bash
+     ! git grep -n "TEMPORARY S2 STUB"
+     ```
+  2. Confirm out-of-scope files were never modified since `eb35020`:
+     ```bash
+     ! git diff --name-only eb35020..HEAD | grep -E '^(gemini_web2api\.py|pyproject\.toml|requirements\.txt|Dockerfile|cloudflare/|deploy/)'
+     ```
+  3. Confirm zero new `@gmail.com` addresses or real credentials/cookies/tokens introduced since `eb35020` (**AC-11**):
+     ```bash
+     ! git diff eb35020..HEAD -- ':!docs/superpowers/plans/*' | grep -E '^\+.*[A-Za-z0-9._%+-]+@gmail\.com'
+     ! git diff eb35020..HEAD | grep -E '^\+.*(__Secure-1PSID=[A-Za-z0-9._-]{20,}|SNlM0e":"[A-Za-z0-9._-]{20,})'
+     ```
+  4. Confirm only the two old-format tool test blocks in `tests/test_multi_account_server.py` (L516-569) and `tests/test_modular_sync.py` (L403-424) were modified among existing tests (**AC-10**), and are named in S2's commit message:
+     ```bash
+     git diff eb35020..HEAD -- tests/test_multi_account_server.py tests/test_modular_sync.py
+     ```
+  5. After merging S2 to `main`, run the full test gate 3 consecutive times on `main` (**AC-12**):
+     ```bash
+     for i in 1 2 3; do
+       env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests || exit 1
+     done
+     ```
+     -> All 3 runs exit `0` with `OK`.
+
+---
+
+## Acceptance Criteria Traceability Matrix (AC-1..AC-12)
+
+| AC | Requirement Summary | Phase / Task(s) | Exact Test Name(s) / Verification |
+|---|---|---|---|
+| **AC-1** | Every Go test intent listed in S1 has a passing Python test with matching name intent and expected values/substrings | Phase 1 S1: S1.1, S1.2, S1.3, S1.4 | `tests/test_tool_bridge.py`: `test_parses_lenient_replies`, `test_rejects_unusable_calls`, `test_allows_empty_arguments_without_required_parameters`, `test_repairs_invalid_escape_in_arguments`, `test_rejects_malformed_tool_call`, `test_parses_fenced_jsx_arguments`, `test_keeps_plain_text_reply`, `test_strips_auto_linked_urls_in_arguments`, `test_retries_unusable_tool_call`, `test_retries_malformed_tool_call`, `test_fails_instead_of_fabricating_tool_call`, `test_auto_tool_choice_keeps_plain_text`, `test_build_prompt_uses_agent_framing`, `test_build_prompt_asks_for_code_fence`, `test_render_history_tool_calls_results_system_and_images`, `test_google_tools_mode_mapping_and_filtering`, `test_render_google_history_system_calls_results_and_images` |
+| **AC-2** | `build_prompt` for weather tool + one user message equals pinned golden string | Phase 1 S1: S1.1 | `tests/test_tool_bridge.py::test_build_prompt_weather_golden` |
+| **AC-3** | Chat forced `done`, fake replies `["Sure.", missing-args, valid]` -> 200 with 1 `done` call, 3 calls on SAME account, retry prompts explain failure | Phase 1 S2: S2.2; Phase 2: 2.2 | `tests/test_tool_bridge_server.py::test_chat_forced_tool_retries_three_times_on_same_account`, `test_chat_upstream_failover_before_bridge_retry_pins_winning_account`, `test_dynamic_catalog_bridge_retry_reuses_same_account_and_route` |
+| **AC-4** | Chat forced/required with only prose replies -> 502 after exactly 3 calls, body explains failure, no `tool_calls` or raw JSON in any 200 body | Phase 1 S2: S2.2; Phase 2: 2.2 | `tests/test_tool_bridge_server.py::test_chat_forced_and_required_prose_only_returns_502_after_3_attempts` |
+| **AC-5** | ```` ```json ```` + re-quoted JSX retried (never assistant content); fenced JSX byte-exact; `[url](url)` -> plain URL | Phase 1 S1: S1.2; Phase 1 S2: S2.2; Phase 2: 2.2 | `tests/test_tool_bridge.py::test_rejects_malformed_tool_call`, `test_parses_fenced_jsx_arguments`, `test_strips_auto_linked_urls_in_arguments`; `tests/test_tool_bridge_server.py::test_chat_jsx_malformed_retry_fenced_exact_and_autolink_strip` |
+| **AC-6** | `auto` + plain text reply -> 200 text, 1 upstream call, `finish_reason:"stop"` | Phase 1 S1: S1.3; Phase 1 S2: S2.2; Phase 2: 2.2 | `tests/test_tool_bridge.py::test_auto_tool_choice_keeps_plain_text`; `tests/test_tool_bridge_server.py::test_chat_auto_plain_text_reply_single_attempt` |
+| **AC-7** | Responses API: `function_call` item with compact JSON args; tool result round-trip renders `[Tool Result for ID …]` | Phase 1 S2: S2.3; Phase 2: 2.2 | `tests/test_tool_bridge_server.py::test_responses_tool_call_and_result_round_trip`; `tests/test_modular_sync.py::test_responses_function_call_stream_has_complete_event_sequence` |
+| **AC-8** | Google path: `functionCall` part with args object; `ANY` + 1 allowed forces it; `NONE` -> no bridge; history `[Call Tool: …]`/`[Tool Result for …]`; 502 Google shape | Phase 1 S1: S1.1; Phase 1 S2: S2.4; Phase 2: 2.2 | `tests/test_tool_bridge.py::test_google_tools_mode_mapping_and_filtering`, `test_render_google_history_system_calls_results_and_images`; `tests/test_tool_bridge_server.py::test_google_tool_bridge_function_call_modes_history_and_502` |
+| **AC-9** | `stream:true` with tools -> tool-call delta chunks (`index`, `id`, `type`, `function`, `role` on first) + final `finish_reason:"tool_calls"` chunk + `[DONE]` | Phase 1 S2: S2.2; Phase 2: 2.2 | `tests/test_tool_bridge_server.py::test_chat_stream_with_tools_emits_delta_chunks_and_done`; `tests/test_multi_account_server.py::test_tool_calling_non_stream_and_stream_in_multi_account_mode` |
+| **AC-10** | Requests without tools (chat, responses, google) byte-identical to `main` (golden tests); all 145 existing tests pass (only 2 old-format assertions updated, named in commit) | Phase 1 S2: S2.1, S2.2, S2.3, S2.4; Phase 2: 2.2, 2.3 | `tests/test_tool_bridge_server.py::test_no_tools_prompts_byte_identical_golden`, `test_tools_image_helpers_preserved`, `test_chat_no_tools_and_tool_choice_none_skip_bridge`, `test_responses_no_tools_prompt_byte_identical`, `test_google_no_tools_prompt_byte_identical` + full 145-test suite |
+| **AC-11** | `README.md` updated ("Tool Calling" section); no real email/cookie/token in any committed file | Phase 1 S2: S2.5; Phase 2: 2.3 | `tests/test_tool_bridge_server.py::test_readme_documents_tool_bridge` + Task 2.3 `git diff` grep checks |
+| **AC-12** | Gate passes 3x on `main` after merge; S1 and S2 ran in parallel in separate worktrees | Phase 1 S1 & S2; Phase 2: 2.1, 2.3 | Task 2.3 3x gate loop (`env -i PATH=/usr/bin:/bin HOME=/nonexistent /usr/bin/python3 -m unittest discover -s tests`) |
