@@ -414,6 +414,79 @@ class ParseReplyTests(unittest.TestCase):
             self.assertEqual(calls[0]["function"]["name"], "get_weather")
             self.assertEqual(calls[0]["function"]["arguments"], '{"city":"Hanoi"}')
 
+    def test_required_nullable_arguments_are_completed(self):
+        tools = [{
+            "name": "set_alert",
+            "parameters": {
+                "required": ["symbol", "above", "below", "close_above"],
+                "properties": {
+                    "symbol": {"type": "string"},
+                    "above": {"type": ["number", "null"]},
+                    "below": {"type": ["number", "null"]},
+                    "close_above": {
+                        "type": ["string", "null"], "enum": ["5m", None],
+                    },
+                    "optional_note": {"type": ["string", "null"]},
+                },
+            },
+        }]
+        for supplied, expected in (
+            ({"below": 95}, {"above": None, "below": 95, "close_above": None}),
+            ({"above": 105, "below": None, "close_above": "5m"},
+             {"above": 105, "below": None, "close_above": "5m"}),
+            ({"above": 105, "below": 95},
+             {"above": 105, "below": 95, "close_above": None}),
+            ({}, {"above": None, "below": None, "close_above": None}),
+        ):
+            with self.subTest(supplied=supplied):
+                reply = json.dumps({"tool_calls": [{
+                    "name": "set_alert", "arguments": {"symbol": "TESTUSDT", **supplied},
+                }]})
+                calls, content = tb.parse_reply(reply, tools, "set_alert")
+                self.assertEqual(content, "")
+                self.assertEqual(
+                    json.loads(calls[0]["function"]["arguments"]),
+                    {"symbol": "TESTUSDT", **expected},
+                )
+
+    def test_required_nullable_arguments_are_completed_inside_present_objects(self):
+        nested = {
+            "type": ["object", "null"],
+            "properties": {"limit": {"type": ["null", "number"]}},
+            "required": ["limit"],
+        }
+        tools = [{"name": "configure", "parameters": {
+            "required": ["config"],
+            "properties": {"config": nested, "optional": nested},
+        }}]
+        for raw, expected in (
+            ({}, {"config": None}),
+            ({"config": None}, {"config": None}),
+            ({"config": {}, "optional": {}},
+             {"config": {"limit": None}, "optional": {"limit": None}}),
+        ):
+            with self.subTest(raw=raw):
+                reply = json.dumps({"tool_calls": [{"name": "configure", "arguments": raw}]})
+                calls, _content = tb.parse_reply(reply, tools, "configure")
+                self.assertEqual(json.loads(calls[0]["function"]["arguments"]), expected)
+
+    def test_missing_or_null_required_field_still_rejected_when_null_is_not_allowed(self):
+        for prop in (
+            {"type": "string"},
+            {"type": ["number", "string"]},
+            {"type": ["string", "null"], "enum": ["5m"]},
+            {"type": ["number", "null"], "const": 10},
+            {"type": ["number", "null"], "not": {"type": "null"}},
+        ):
+            for raw in ({}, {"value": None}):
+                with self.subTest(prop=prop, raw=raw):
+                    tools = [{"name": "done", "parameters": {
+                        "required": ["value"], "properties": {"value": prop},
+                    }}]
+                    reply = json.dumps({"tool_calls": [{"name": "done", "arguments": raw}]})
+                    with self.assertRaisesRegex(ValueError, 'missing required argument "value"'):
+                        tb.parse_reply(reply, tools, "done")
+
     def test_rejects_unusable_calls(self):
         tools = self._sample_tools()
 

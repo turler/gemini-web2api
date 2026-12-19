@@ -307,6 +307,51 @@ class ChatToolBridgeServerTests(_ServerTestBase):
         self.assertIn("Your previous reply could not be used", calls[2][1])
         self.assertIn('missing required argument "answer"', calls[2][1])
 
+    def test_chat_strict_one_sided_alert_fills_null_without_retry(self):
+        rt, _sa, _sb = self._make_two_account_runtime()
+        port = self._start_server(rt)
+        supplied = {
+            "symbol": "TESTUSDT", "below": 95, "side_below": "short",
+            "plan_below": "Evaluate below the level", "close_below": "5m",
+        }
+        props = {
+            "symbol": {"type": "string"},
+            "above": {"type": ["number", "null"], "exclusiveMinimum": 0},
+            "side_above": {"type": ["string", "null"], "enum": ["long", "short", None]},
+            "plan_above": {"type": ["string", "null"]},
+            "close_above": {"type": ["string", "null"], "enum": ["5m", None]},
+            "below": {"type": ["number", "null"], "exclusiveMinimum": 0},
+            "side_below": {"type": ["string", "null"], "enum": ["long", "short", None]},
+            "plan_below": {"type": ["string", "null"]},
+            "close_below": {"type": ["string", "null"], "enum": ["5m", None]},
+            "venue": {"type": ["string", "null"], "enum": ["paper", None]},
+        }
+        tool = {"type": "function", "function": {
+            "name": "et_set_alert", "strict": True, "parameters": {
+                "type": "object", "properties": props, "required": list(props),
+                "additionalProperties": False,
+            },
+        }}
+        reply = json.dumps({"tool_calls": [{"name": "et_set_alert", "arguments": supplied}]})
+
+        with mock.patch("gemini_web2api.server.generate", return_value=reply) as generate:
+            status, _headers, body = self._request(port, "POST", "/v1/chat/completions", {
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "Set a one-sided alert."}],
+                "tools": [tool], "tool_choice": "required",
+            })
+
+        self.assertEqual(status, 200)
+        generate.assert_called_once()
+        choice = json.loads(body)["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        [call] = choice["message"]["tool_calls"]
+        self.assertEqual(call["function"]["name"], "et_set_alert")
+        self.assertEqual(
+            json.loads(call["function"]["arguments"]),
+            {key: supplied.get(key) for key in props},
+        )
+
     def test_chat_forced_and_required_prose_only_returns_502_after_3_attempts(self):
         for label, tool_choice, expected_reason in [
             ("required", "required", "expected at least one tool call, got plain text"),

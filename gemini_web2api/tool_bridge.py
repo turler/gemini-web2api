@@ -465,7 +465,23 @@ def _normalize_arguments(raw) -> dict:
     raise ValueError("arguments must be a JSON object")
 
 
+def _allows_explicit_null(schema) -> bool:
+    """Recognize direct nullable types in the strict tool schema, not arbitrary JSON Schema."""
+    if not isinstance(schema, dict):
+        return False
+    ptype = schema.get("type")
+    if ptype != "null" and not (isinstance(ptype, list) and "null" in ptype):
+        return False
+    # Don't manufacture null when other constraints exclude it or need resolution.
+    if any(key in schema for key in ("", "", "allOf", "anyOf", "oneOf", "not", "if")):
+        return False
+    if "enum" in schema and not (isinstance(schema["enum"], list) and None in schema["enum"]):
+        return False
+    return schema.get("const") is None
+
+
 def _check_required_arguments(schema, args: dict, prefix: str = "") -> None:
+    """Complete omitted strict-nullable fields while checking required arguments."""
     if not isinstance(schema, dict):
         return
     props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
@@ -477,9 +493,12 @@ def _check_required_arguments(schema, args: dict, prefix: str = "") -> None:
             continue
         required_set.add(key)
         path = f"{prefix}.{key}" if prefix else key
-        if key not in args or args[key] is None:
-            raise ValueError(f'missing required argument "{path}"')
         prop_schema = props.get(key)
+        if key not in args or args[key] is None:
+            if not _allows_explicit_null(prop_schema):
+                raise ValueError(f'missing required argument "{path}"')
+            args.setdefault(key, None)
+            continue
         if isinstance(prop_schema, dict):
             val = args[key]
             if isinstance(val, dict):
