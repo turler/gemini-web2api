@@ -103,7 +103,7 @@ _GOLDEN_PAYLOAD = (
     "%2C+1%2C+null%2C+null%2C+1%2C+0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+%5B%5B4%5D%5D%2C+"
     "0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+1%2C+null%2C+null%2C+"
     "%5B4%5D%2C+2%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
-    "%5B2%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
+    "%5B2%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+40%2C+null%2C+null%2C+"
     "null%2C+0%2C+null%2C+null%2C+null%2C+null%2C+null%2C+%5C%2211111111-2222-3333-4444-"
     "555555555555%5C%22%2C+null%2C+%5B%5D%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+"
     "1%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+null%2C+3%2C+"

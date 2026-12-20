@@ -19,6 +19,61 @@ except ImportError:
 
 from .config import CONFIG
 
+# Keep Auto on its original fast path, including callers using the Lite ID.
+_LITE_MODEL_ID = "8c46e95b1a07cecc"
+_LEGACY_AUTO_LITE_MODES = {4, 6}
+_EXPECTED_LABEL = {
+    "gemini-auto": "3.5 Flash-Lite",
+    "gemini-everyday-help": "Helium",
+    "gemini-deeper-analysis": "Neon",
+}
+_LABELS = {label.lower(): label for label in _EXPECTED_LABEL.values()}
+_METADATA_LABEL = re.compile(r'"[0-9a-f]{16}",null,null,"([^"]{3,30})",true', re.I)
+
+
+def _is_auto_lite(route, model_id) -> bool:
+    if route is None:
+        return model_id in _LEGACY_AUTO_LITE_MODES or model_id == _LITE_MODEL_ID
+    return route.model.name.lower() in {"gemini-auto", "gemini-flash-lite", "ma_lite"} or (
+        route.model.model_id.lower() == _LITE_MODEL_ID
+    )
+
+
+def _observed_labels(line: str) -> set[str]:
+    """Read only the known, typed metadata tuple from decoded frames."""
+    if '"wrb.fr"' not in line:
+        return set()
+    try:
+        frame = json.loads(line)
+        root = json.loads(frame[0][2])
+    except (ValueError, IndexError, TypeError, KeyError, RecursionError):
+        return set()
+    labels: set[str] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, list):
+            continue
+        stack.extend(item for item in node if isinstance(item, list))
+        for idx in range(len(node) - 4):
+            key, second, third, label, flag = node[idx:idx + 5]
+            if not (isinstance(key, str) and second is None and third is None
+                    and isinstance(label, str) and flag is True):
+                continue
+            if _METADATA_LABEL.fullmatch(json.dumps(node[idx:idx + 5], separators=(",", ":"))[1:-1]):
+                # Never emit arbitrary strings provided by upstream.
+                labels.add(_LABELS.get(label.lower(), "other"))
+    return labels
+
+
+def _warn_observed_mismatch(route, model_id, labels: set[str]) -> None:
+    name = route.model.name if route is not None else {4: "gemini-auto", 6: "gemini-flash-lite"}.get(model_id)
+    expected = "3.5 Flash-Lite" if _is_auto_lite(route, model_id) else _EXPECTED_LABEL.get(name)
+    if name not in _EXPECTED_LABEL and expected == "3.5 Flash-Lite":
+        name = "gemini-flash-lite"
+    if expected and labels and labels != {expected}:
+        log(f"Gemini model mismatch: requested={name} expected={expected} observed={','.join(sorted(labels))}")
+
 
 class UpstreamError(RuntimeError):
     """Generic Gemini upstream failure."""
@@ -234,6 +289,8 @@ def _build_payload(
         if extra_fields:
             for k, v in extra_fields.items():
                 inner[k] = v
+    authenticated = route is not None or session is not None or bool(CONFIG.get("xsrf_token"))
+    inner[49] = 40 if authenticated and not _is_auto_lite(route, model_id) else None
     outer = [None, json.dumps(inner)]
     params = {"f.req": json.dumps(outer)}
     xsrf = session.xsrf if session is not None else CONFIG.get("xsrf_token")
@@ -356,7 +413,12 @@ def generate(
             if on_set_cookie and sc:
                 on_set_cookie(sc)
             raw = resp.read().decode("utf-8", errors="replace")
-            return extract_response_text(raw)
+            text = extract_response_text(raw)
+            labels: set[str] = set()
+            for line in raw.splitlines():
+                labels.update(_observed_labels(line))
+            _warn_observed_mismatch(route, model_id, labels)
+            return text
         except (UpstreamAuthError, UpstreamRateLimited):
             raise
         except urllib.error.HTTPError as e:
@@ -448,6 +510,7 @@ def generate_stream(
                 if on_set_cookie and sc:
                     on_set_cookie(sc)
                 buf = ""
+                labels: set[str] = set()
                 for chunk in resp.iter_text():
                     buf += chunk
                     if "BardErrorInfo" in buf:
@@ -458,6 +521,7 @@ def generate_stream(
                             )
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
+                        labels.update(_observed_labels(line))
                         for t in _extract_texts_from_line(line):
                             if t == emitted_raw_text or emitted_raw_text.startswith(t):
                                 continue
@@ -467,6 +531,8 @@ def generate_stream(
                             emitted_raw_text = t
                             if delta:
                                 yield delta
+                labels.update(_observed_labels(buf))
+                _warn_observed_mismatch(route, model_id, labels)
             return
         except (UpstreamAuthError, UpstreamRateLimited):
             raise
