@@ -18,6 +18,7 @@ from .gemini import (
     generate,
     generate_stream,
     log,
+    visible_len,
 )
 from .session import AccountSession, EmailMismatch
 from .tools import messages_to_prompt, google_contents_to_prompt
@@ -237,8 +238,8 @@ def _format_account_state(rt: MultiAccountRuntime, email: str) -> str:
 
 
 def _usage(prompt: str, text: str) -> dict:
-    p = len(prompt) // 4
-    c = len(text or "") // 4
+    p = visible_len(prompt) // 4
+    c = visible_len(text) // 4
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
@@ -1090,8 +1091,8 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     "id": cid, "object": "chat.completion", "created": int(time.time()),
                     "model": model_name,
                     "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                    "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
-                              "total_tokens": (len(prompt)+len(text or ""))//4},
+                    "usage": {"prompt_tokens": visible_len(prompt)//4, "completion_tokens": visible_len(text)//4,
+                              "total_tokens": (visible_len(prompt)+visible_len(text))//4},
                 }, extra_headers=extra_headers)
             return
 
@@ -1292,8 +1293,8 @@ class GeminiHandler(BaseHTTPRequestHandler):
             "id": cid, "object": "chat.completion", "created": int(time.time()),
             "model": model_name,
             "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
-                      "total_tokens": (len(prompt)+len(text or ""))//4},
+            "usage": {"prompt_tokens": visible_len(prompt)//4, "completion_tokens": visible_len(text)//4,
+                      "total_tokens": (visible_len(prompt)+visible_len(text))//4},
         }, extra_headers=extra_headers)
 
     # ─── /v1/responses (Codex CLI) ───────────────────────────────────────────
@@ -1501,9 +1502,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 )
 
             usage = {
-                "input_tokens": len(prompt) // 4,
-                "output_tokens": len(text or "") // 4,
-                "total_tokens": (len(prompt) + len(text or "")) // 4,
+                "input_tokens": visible_len(prompt) // 4,
+                "output_tokens": visible_len(text) // 4,
+                "total_tokens": (visible_len(prompt) + visible_len(text)) // 4,
             }
             base_response = {
                 "id": rid,
@@ -1622,7 +1623,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         else:
             self.send_json({"id": rid, "object": "response", "created_at": int(time.time()), "status": "completed",
                             "model": model_name, "output": output,
-                            "usage": {"input_tokens": len(prompt)//4, "output_tokens": len(text or "")//4, "total_tokens": (len(prompt)+len(text or ""))//4}},
+                            "usage": {"input_tokens": visible_len(prompt)//4, "output_tokens": visible_len(text)//4, "total_tokens": (visible_len(prompt)+visible_len(text))//4}},
                            extra_headers=extra_headers)
 
     # ─── /v1beta/models (Google Gemini CLI) ──────────────────────────────────
@@ -1671,7 +1672,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": {"message": "empty content"}}, 400)
                 return
             prompt = build_prompt(g_tools, g_mode, g_forced, history)
-            log(f"Google API: model={log_model} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
+            log(f"Google API: model={log_model} stream={stream} tools={has_tools} prompt_len={visible_len(prompt)}")
             res = self._run_tool_bridge(
                 rt=rt,
                 pin=pin,
@@ -1698,7 +1699,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": {"message": "empty content"}}, 400)
                 return
 
-            log(f"Google API: model={log_model} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
+            log(f"Google API: model={log_model} stream={stream} tools={has_tools} prompt_len={visible_len(prompt)}")
 
             if rt is not None:
                 if stream:
@@ -1738,9 +1739,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
                             final_chunk = {
                                 "candidates": [{"finishReason": "STOP", "index": 0}],
                                 "usageMetadata": {
-                                    "promptTokenCount": len(prompt) // 4,
-                                    "candidatesTokenCount": len(full_text) // 4,
-                                    "totalTokenCount": (len(prompt) + len(full_text)) // 4,
+                                    "promptTokenCount": visible_len(prompt) // 4,
+                                    "candidatesTokenCount": visible_len(full_text) // 4,
+                                    "totalTokenCount": (visible_len(prompt) + visible_len(full_text)) // 4,
                                 },
                                 "modelVersion": resolved_model_name,
                             }
@@ -1790,9 +1791,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         final_chunk = {
                             "candidates": [{"finishReason": "STOP", "index": 0}],
                             "usageMetadata": {
-                                "promptTokenCount": len(prompt) // 4,
-                                "candidatesTokenCount": len(full_text) // 4,
-                                "totalTokenCount": (len(prompt) + len(full_text)) // 4,
+                                "promptTokenCount": visible_len(prompt) // 4,
+                                "candidatesTokenCount": visible_len(full_text) // 4,
+                                "totalTokenCount": (visible_len(prompt) + visible_len(full_text)) // 4,
                             },
                             "modelVersion": model_name,
                         }
@@ -1868,9 +1869,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         final_chunk = {
                             "candidates": [{"finishReason": "STOP", "index": 0}],
                             "usageMetadata": {
-                                "promptTokenCount": len(prompt) // 4,
-                                "candidatesTokenCount": len(full_text) // 4,
-                                "totalTokenCount": (len(prompt) + len(full_text)) // 4,
+                                "promptTokenCount": visible_len(prompt) // 4,
+                                "candidatesTokenCount": visible_len(full_text) // 4,
+                                "totalTokenCount": (visible_len(prompt) + visible_len(full_text)) // 4,
                             },
                             "modelVersion": model_name,
                         }
@@ -1909,9 +1910,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
             "index": 0,
         }
         usage = {
-            "promptTokenCount": len(prompt) // 4,
-            "candidatesTokenCount": len(text or "") // 4,
-            "totalTokenCount": (len(prompt) + len(text or "")) // 4,
+            "promptTokenCount": visible_len(prompt) // 4,
+            "candidatesTokenCount": visible_len(text) // 4,
+            "totalTokenCount": (visible_len(prompt) + visible_len(text)) // 4,
         }
         response_obj = {
             "candidates": [candidate],

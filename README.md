@@ -30,6 +30,29 @@ python gemini_web2api.py
 
 Server starts at `http://localhost:8081/v1`.
 
+## Generated images
+
+When Gemini generates an image, the reply text contains it inline as a markdown data URL:
+
+```
+![generated image](data:image/jpeg;base64,...)
+```
+
+- Works on every endpoint that returns text (`/v1/chat/completions`, `/v1/responses`, Google native). No new fields.
+- The image is downloaded server-side with the account cookies, because Google's URL returns 403 to anyone else. It is the up-to-2048px JPEG rendition.
+- Image generation needs a signed-in account.
+- With streaming, the data URL arrives split over several `content` deltas; concatenate them before decoding.
+- If the download fails you get `[Image was generated but could not be downloaded]` instead.
+- Data URLs you send back as chat history are replaced with `[generated image]` before reaching Gemini, and are not counted in `usage`.
+
+Decode in Python:
+
+```python
+import base64, re
+b64 = re.search(r"data:image/\w+;base64,([A-Za-z0-9+/=]+)", content).group(1)
+open("out.jpg", "wb").write(base64.b64decode(b64))
+```
+
 ## Client Configuration
 
 ### Cherry Studio / ChatBox / any OpenAI client
