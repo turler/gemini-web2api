@@ -1,4 +1,5 @@
 """Gemini StreamGenerate protocol implementation with httpx streaming."""
+import base64
 import json
 import time
 import uuid
@@ -259,6 +260,8 @@ def _build_payload(
     route=None,
     request_id=None,
 ) -> str:
+    # Callers echo earlier replies back as history; don't send megabytes of base64 upstream.
+    prompt = _DATA_IMAGE.sub("[generated image]", prompt)
     inner = [None] * 102
     if file_refs:
         refs = [[None, None, ref] for ref in file_refs]
@@ -342,6 +345,117 @@ def _extract_texts_from_line(line: str) -> list:
         return []
 
 
+# Generated images: the reply text only holds a dead placeholder URL. The real one
+# sits in the candidate's rich-content block and needs the account cookies to fetch,
+# so it is downloaded here and returned inline as a data URL.
+# Dead placeholder URL, plus a web-UI widget tag that comes with some image replies.
+_IMAGE_PLACEHOLDER = re.compile(
+    r'(?:http://googleusercontent\.com/image_generation_content/[\d_]+|<StyleElicitation\s*/>)\n?'
+)
+_DATA_IMAGE = re.compile(r'!\[generated image\]\(data:image/[^)\s]*\)')
+_IMAGE_FAILED = "[Image was generated but could not be downloaded]"
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+# Host-only cookies of other Google apps; once flattened into one header they make
+# the image host answer 403.
+_IMAGE_SKIP_COOKIES = {"OSID", "__Secure-OSID", "COMPASS"}
+
+
+def visible_len(text: str) -> int:
+    """Length without inline image payloads (for usage estimates)."""
+    return len(_DATA_IMAGE.sub("[generated image]", text or ""))
+
+
+def _extract_image_urls_from_line(line: str) -> list:
+    if '"wrb.fr"' not in line or "googleusercontent" not in line:
+        return []
+    try:
+        candidates = json.loads(json.loads(line)[0][2])[4]
+    except (ValueError, IndexError, TypeError, KeyError):
+        return []
+    for cand in candidates or []:
+        try:
+            rich = cand[12]
+            if isinstance(rich, list) and len(rich) > 7 and rich[7]:
+                entries = rich[7][0]
+            else:  # sparse form: field 7 is keyed "8" in a trailing dict
+                sparse = rich if isinstance(rich, dict) else rich[-1]
+                entries = sparse["8"][0]
+        except (IndexError, TypeError, KeyError):
+            continue
+        urls = []
+        for entry in entries:
+            try:
+                url = entry[0][3][3]
+            except (IndexError, TypeError, KeyError):
+                continue
+            if isinstance(url, str) and url.startswith("https://"):
+                urls.append(url)
+        if urls:
+            return urls
+    return []
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _open_once(url: str, headers: dict) -> tuple:
+    """One GET without following redirects: (status, headers, body)."""
+    handlers = [_NoRedirect(), urllib.request.HTTPSHandler(context=_get_ssl_ctx())]
+    proxy = CONFIG.get("proxy")
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.build_opener(*handlers).open(req, timeout=60) as resp:
+            return resp.status, resp.headers, resp.read(_MAX_IMAGE_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, b""
+
+
+def _download_image(url: str, session=None) -> str:
+    """Fetch a generated image with the account cookies; return a data URL."""
+    if session is not None:
+        cookie_str, authuser = session.cookie_header, session.account.u_index
+    else:
+        cookie_str, authuser = load_cookie()[0], CONFIG.get("auth_user") or 0
+    cookie_str = "; ".join(
+        part for part in cookie_str.split("; ")
+        if part.split("=", 1)[0] not in _IMAGE_SKIP_COOKIES
+    )
+    url = f"{url}=s2048-rj?authuser={authuser}"
+    for _ in range(6):
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+        if parsed.scheme != "https" or not host.endswith((".google.com", ".googleusercontent.com")):
+            raise UpstreamError("unexpected image host")
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        if cookie_str and host.endswith(".google.com"):
+            headers["Cookie"] = cookie_str
+        status, resp_headers, body = _open_once(url, headers)
+        location = resp_headers.get("Location")
+        if 300 <= status < 400 and location:
+            url = urllib.parse.urljoin(url, location)
+            continue
+        mime = (resp_headers.get("Content-Type") or "").split(";")[0].strip()
+        if status != 200 or not mime.startswith("image/") or len(body) > _MAX_IMAGE_BYTES:
+            raise UpstreamError(f"image download failed: HTTP {status}")
+        return f"data:{mime};base64,{base64.b64encode(body).decode()}"
+    raise UpstreamError("image download failed: too many redirects")
+
+
+def _render_images(urls: list, session=None) -> str:
+    parts = []
+    for url in urls:
+        try:
+            parts.append(f"![generated image]({_download_image(url, session)})")
+        except Exception as e:
+            log(f"Generated image error: {type(e).__name__}: {e}")
+            parts.append(_IMAGE_FAILED)
+    return "\n\n".join(parts)
+
+
 def extract_response_text(raw: str) -> str:
     """Parse full response to get final text."""
     bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
@@ -415,9 +529,14 @@ def generate(
             raw = resp.read().decode("utf-8", errors="replace")
             text = extract_response_text(raw)
             labels: set[str] = set()
+            image_urls: list = []
             for line in raw.splitlines():
                 labels.update(_observed_labels(line))
+                image_urls = _extract_image_urls_from_line(line) or image_urls
             _warn_observed_mismatch(route, model_id, labels)
+            if image_urls:
+                text = _IMAGE_PLACEHOLDER.sub("", text).strip()
+                text = "\n\n".join(filter(None, [text, _render_images(image_urls, session)]))
             return text
         except (UpstreamAuthError, UpstreamRateLimited):
             raise
@@ -511,6 +630,7 @@ def generate_stream(
                     on_set_cookie(sc)
                 buf = ""
                 labels: set[str] = set()
+                image_urls: list = []
                 for chunk in resp.iter_text():
                     buf += chunk
                     if "BardErrorInfo" in buf:
@@ -522,6 +642,7 @@ def generate_stream(
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
                         labels.update(_observed_labels(line))
+                        image_urls = _extract_image_urls_from_line(line) or image_urls
                         for t in _extract_texts_from_line(line):
                             if t == emitted_raw_text or emitted_raw_text.startswith(t):
                                 continue
@@ -529,10 +650,18 @@ def generate_stream(
                                 raise UpstreamError("Gemini stream content changed during retry")
                             delta = clean_text(t[len(emitted_raw_text):], strip=False)
                             emitted_raw_text = t
+                            if image_urls:
+                                delta = _IMAGE_PLACEHOLDER.sub("", delta)
                             if delta:
                                 yield delta
                 labels.update(_observed_labels(buf))
+                image_urls = _extract_image_urls_from_line(buf) or image_urls
                 _warn_observed_mismatch(route, model_id, labels)
+                if image_urls:
+                    images_md = "\n\n" + _render_images(image_urls, session)
+                    # Small deltas: SSE readers often cap line length (Go: 64 KiB).
+                    for i in range(0, len(images_md), 16000):
+                        yield images_md[i:i + 16000]
             return
         except (UpstreamAuthError, UpstreamRateLimited):
             raise
